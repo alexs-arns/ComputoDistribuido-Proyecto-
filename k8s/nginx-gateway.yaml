@@ -1,0 +1,253 @@
+#API Gateway con 2 réplicas de Nginx, equivalente a los 2 Nginx, consul-template y HAProxy de docker-compose
+#El ConfigMap trae un nginx.conf fijo, equivalente a nginx-gateway/templates/nginx.conf.ctmpl, donde
+#cada upstream usa server <servicio>.default.svc.cluster.local con resolve, y Nginx vuelve a
+#consultar ese nombre en el DNS del cluster cada 5 s
+#El DNS de un Service headless solo devuelve los Pods que pasan su readinessProbe, así que Nginx
+#ve altas y bajas de réplicas solo
+#El Service nginx-gateway (ClusterIP) es una IP virtual fija que reparte las conexiones entre los
+#2 Nginx, y Nginx reparte cada llamada gRPC entre las réplicas
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nginx-gateway-config
+data:
+  nginx.conf: |
+    #Dos puertas de entrada
+    #Puerto 8000 para REST (navegador con fetch y JSON) hacia las réplicas de api-rest, que traduce REST a gRPC
+    #Puerto 9000 para gRPC (api-rest, scan, hardening y grpcurl) hacia las réplicas de machines, scan y hardening
+
+    events {}
+
+    http {
+        #Log de cada petición con la réplica a la que fue (cabecera x-instance-id con el nombre del Pod) y su IP
+        #kubectl logs -f deploy/nginx-gateway      (o -l app=nginx-gateway para ver los 2)
+        log_format gateway '$request -> $upstream_http_x_instance_id ($upstream_addr) status=$status';
+        access_log /dev/stdout gateway;
+
+        #DNS del cluster (CoreDNS), con valid en 5s para volver a preguntar cada 5 s aunque CoreDNS diga
+        #que la respuesta dura 30 s, y así ver rápido un Pod nuevo o uno que se fue
+        #Este resolver no usa los dominios de búsqueda, por eso los nombres van completos
+        #(scan.default.svc.cluster.local y no solo scan)
+        resolver kube-dns.kube-system.svc.cluster.local valid=5s ipv6=off;
+        resolver_timeout 2s;
+
+        #Semáforo con un máximo de 10 peticiones atendiéndose a la vez en este gateway, y como hay 2
+        #gateways el sistema completo acepta hasta 20
+        #La clave es $server_name (gateway), igual para todas las peticiones, así que el límite es
+        #global para el gateway
+        #La petición número 11 no espera y se rechaza con 503, y en gRPC (HTTP/2) cada llamada
+        #simultánea cuenta como una conexión
+        limit_conn_zone $server_name zone=gateway_conns:1m;
+
+        #Cada upstream es un grupo de réplicas
+        #zone es la memoria compartida donde Nginx guarda las IPs que va resolviendo, obligatoria con resolve
+        #resolve hace que el nombre se vuelva a resolver durante la ejecución (Nginx 1.27.3 o superior)
+        #least_conn envía cada petición a la réplica con menos conexiones activas
+        #max_fails y fail_timeout son el health check pasivo de Nginx, debajo de las probes de Kubernetes
+
+        #--- Upstream REST, el traductor api-rest ---
+        upstream api_rest_pool {
+            zone api_rest_pool 64k;
+            least_conn;
+            server api-rest.default.svc.cluster.local:8080 resolve max_fails=3 fail_timeout=30s;
+        }
+
+        #--- Upstreams gRPC, los backends en el puerto 50051 ---
+        upstream machines_pool {
+            zone machines_pool 64k;
+            least_conn;
+            server machines.default.svc.cluster.local:50051 resolve max_fails=3 fail_timeout=30s;
+        }
+
+        upstream hardening_pool {
+            zone hardening_pool 64k;
+            least_conn;
+            server hardening.default.svc.cluster.local:50051 resolve max_fails=3 fail_timeout=30s;
+        }
+
+        upstream scan_pool {
+            zone scan_pool 64k;
+            least_conn;
+            server scan.default.svc.cluster.local:50051 resolve max_fails=3 fail_timeout=30s;
+        }
+
+        #--------------------- REST en el puerto 8000 ---------------------
+        server {
+            listen 8000;
+            server_name gateway;
+
+            limit_conn gateway_conns 10;
+
+            #CORS, porque el frontend en otro puerto llama al gateway en el puerto 8000, que es otro origen
+            #always agrega las cabeceras también en las respuestas de error (4xx y 5xx)
+            add_header Access-Control-Allow-Origin  "*" always;
+            add_header Access-Control-Allow-Methods "GET, POST, OPTIONS" always;
+            add_header Access-Control-Allow-Headers "Content-Type, Authorization" always;
+
+            #Preflight de CORS, que se responde aquí sin llegar a los backends
+            if ($request_method = OPTIONS) {
+                return 204;
+            }
+
+            #Si una réplica no acepta la conexión en 2 s, la petición se reintenta en la siguiente
+            #réplica (proxy_next_upstream, activo por defecto)
+            proxy_connect_timeout 2s;
+
+            #Datos del cliente original para el backend
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto $scheme;
+
+            #mTLS hacia api-rest, donde Nginx presenta su certificado, que api-rest exige, y revisa que
+            #api-rest tenga un certificado de la CA con el nombre api-rest
+            #Entre el navegador y Nginx no hay TLS, porque un navegador no tiene certificado de cliente
+            proxy_ssl_certificate         /etc/ssl/certs/grpc/tls.crt;
+            proxy_ssl_certificate_key     /etc/ssl/certs/grpc/tls.key;
+            proxy_ssl_trusted_certificate /etc/ssl/certs/grpc/ca.crt;
+            proxy_ssl_verify              on;
+            proxy_ssl_name                api-rest;
+            proxy_ssl_protocols           TLSv1.3;
+
+            #Todas las rutas REST van al traductor con la ruta completa, sin "/" al final de proxy_pass
+            #El esquema https indica HTTP sobre TLS
+            location /api/ {
+                proxy_pass https://api_rest_pool;
+            }
+
+            #El gateway responde directamente que está vivo, y lo consulta la readinessProbe
+            location = /heartbeat {
+                default_type text/plain;
+                return 200 "nginx gateway alive";
+            }
+        }
+
+        #--------------------- gRPC en el puerto 9000 con mTLS ---------------------
+        #Los certificados vienen del Secret grpc-nginx-gateway-secret, montado en /etc/ssl/certs/grpc
+        #(tls.crt y tls.key con la identidad nginx-gateway, y ca.crt con la CA del proyecto)
+        server {
+            listen 9000 ssl;
+            http2 on; #gRPC funciona sobre HTTP/2
+            server_name gateway;
+
+            #--- Lado servidor, de los clientes hacia Nginx (api-rest, scan, hardening y grpcurl) ---
+            #Nginx presenta su certificado, con SAN nginx-gateway, localhost y 127.0.0.1
+            ssl_certificate     /etc/ssl/certs/grpc/tls.crt;
+            ssl_certificate_key /etc/ssl/certs/grpc/tls.key;
+            ssl_protocols       TLSv1.3;
+            #Nginx exige el certificado del cliente firmado por la CA, la "m" de mTLS
+            #Sin certificado válido Nginx responde 400 y la llamada nunca llega a un backend
+            ssl_verify_client      on;
+            ssl_client_certificate /etc/ssl/certs/grpc/ca.crt;
+
+            #--- Lado cliente, de Nginx hacia los backends ---
+            #Nginx presenta el mismo certificado a los backends, que también exigen uno
+            grpc_ssl_certificate         /etc/ssl/certs/grpc/tls.crt;
+            grpc_ssl_certificate_key     /etc/ssl/certs/grpc/tls.key;
+            grpc_ssl_protocols           TLSv1.3;
+            #Nginx revisa que el backend tenga un certificado de la CA con el nombre esperado
+            #(grpc_ssl_name en cada location), y sin grpc_ssl_trusted_certificate no podría verificarlo
+            grpc_ssl_verify              on;
+            grpc_ssl_trusted_certificate /etc/ssl/certs/grpc/ca.crt;
+
+            limit_conn gateway_conns 10;
+
+            #Equivalente gRPC de proxy_connect_timeout, con grpc_next_upstream activo por defecto
+            grpc_connect_timeout 2s;
+
+            #En gRPC la ruta es /<paquete>.<Servicio>/<Método>, por ejemplo /c2.ScanService/ScanDLP, así
+            #que se enruta por nombre de servicio, y grpc_pass es el equivalente gRPC de proxy_pass
+            #El esquema grpcs indica gRPC sobre TLS, y grpc_ssl_name es el nombre que debe venir en el SAN
+            #del backend, porque sin él Nginx esperaría machines_pool, el nombre del upstream
+            location /c2.MachinesService/ {
+                grpc_ssl_name machines;
+                grpc_pass grpcs://machines_pool;
+            }
+
+            location /c2.HardeningService/ {
+                grpc_ssl_name hardening;
+                grpc_pass grpcs://hardening_pool;
+            }
+
+            location /c2.ScanService/ {
+                grpc_ssl_name scan;
+                grpc_pass grpcs://scan_pool;
+            }
+        }
+    }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nginx-gateway
+  labels:
+    app: nginx-gateway
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: nginx-gateway
+  template:
+    metadata:
+      labels:
+        app: nginx-gateway
+    spec:
+      containers:
+      - name: nginx
+        #Imagen oficial de Nginx con versión fija, 1.27.3 o superior por resolve
+        image: nginx:1.30.5-alpine
+        ports:
+        - containerPort: 8000
+          name: rest
+        - containerPort: 9000
+          name: grpc
+        readinessProbe:
+          httpGet:
+            path: /heartbeat
+            port: 8000
+          periodSeconds: 5
+        livenessProbe:
+          httpGet:
+            path: /heartbeat
+            port: 8000
+          initialDelaySeconds: 5
+          periodSeconds: 10
+        volumeMounts:
+        #Solo se reemplaza el archivo /etc/nginx/nginx.conf con el del ConfigMap
+        #Si cambia el ConfigMap se reinicia con kubectl rollout restart deploy/nginx-gateway
+        - name: config
+          mountPath: /etc/nginx/nginx.conf
+          subPath: nginx.conf
+          readOnly: true
+        #mTLS con el certificado del gateway y la CA
+        - name: tls-certs
+          mountPath: /etc/ssl/certs/grpc
+          readOnly: true
+      volumes:
+      - name: config
+        configMap:
+          name: nginx-gateway-config
+      - name: tls-certs
+        secret:
+          secretName: grpc-nginx-gateway-secret
+---
+#IP virtual fija delante de los 2 Nginx, equivalente al HAProxy de docker-compose
+#kube-proxy, con reglas iptables en el nodo, manda cada conexión nueva a uno de los Pods de Nginx que estén listos
+#Puerto 8000 para REST (port-forward desde el navegador) y puerto 9000 para gRPC (api-rest, scan, hardening y grpcurl)
+apiVersion: v1
+kind: Service
+metadata:
+  name: nginx-gateway
+spec:
+  type: ClusterIP
+  selector:
+    app: nginx-gateway
+  ports:
+  - name: rest
+    port: 8000
+    targetPort: 8000
+    protocol: TCP
+  - name: grpc
+    port: 9000
+    targetPort: 9000
+    protocol: TCP

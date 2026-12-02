@@ -1,0 +1,9 @@
+{
+  "bastion": { "id": "grosogw", "address": "host.minikube.internal:2222", "user": "root" },
+  "management_ip": "172.23.45.254",
+  "scan_paths": ["/root", "/home", "/srv", "/opt", "/var/tmp", "/tmp"],
+  "machines": [
+    { "id": "groso1", "ip": "172.23.45.10", "user": "root", "scenario": "dlp-malware", "vbox_name": "groso1" },
+    { "id": "groso2", "ip": "172.23.45.20", "user": "root", "scenario": "clean", "vbox_name": "groso2" }
+  ]
+}

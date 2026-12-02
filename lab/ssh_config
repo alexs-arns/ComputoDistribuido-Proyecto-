@@ -1,0 +1,29 @@
+#Acceso a mano al laboratorio desde el equipo anfitrión
+#Modo de uso, siempre desde la raíz del proyecto porque las rutas de la llave son relativas
+#ssh -F lab/ssh_config grosogw
+#ssh -F lab/ssh_config groso1 hostname
+#ssh -F lab/ssh_config groso2 'bash -s -- check 172.23.45.254' < labssh/scripts/controls.sh
+#Con ssh -i y -J el salto al bastión no hereda el -i y entra sin llave (Permission denied)
+#Aquí cada Host declara su llave, y -F también se aplica al salto
+#labssh, en Go, no usa este archivo
+
+Host grosogw
+    HostName localhost
+    Port 2222
+    User root
+    IdentityFile lab/keys/c2_lab_ed25519
+    IdentitiesOnly yes
+
+Host groso1
+    HostName 172.23.45.10
+    User root
+    ProxyJump grosogw
+    IdentityFile lab/keys/c2_lab_ed25519
+    IdentitiesOnly yes
+
+Host groso2
+    HostName 172.23.45.20
+    User root
+    ProxyJump grosogw
+    IdentityFile lab/keys/c2_lab_ed25519
+    IdentitiesOnly yes

@@ -1,0 +1,13 @@
+#Huellas SHA256 de las llaves de host ed25519
+#Este archivo se copia a lab/hostkeys.txt y se reemplazan las huellas
+#labssh rechaza cualquier VM cuya huella no coincida, el equivalente SSH del mTLS
+#
+#Cada línea lleva el id del inventario y la huella
+#También se acepta pegar después del id la salida completa de ssh-keygen -lf, y labssh toma el
+#campo que empieza con SHA256
+#
+#Para obtenerlas desde la raíz del proyecto, con lab/ssh_config que trae el bastión y la llave
+#for vm in grosogw groso1 groso2; do echo "$vm $(ssh -F lab/ssh_config $vm ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub | awk '{print $2}')"; done > lab/hostkeys.txt
+grosogw SHA256:REEMPLAZAR
+groso1  SHA256:REEMPLAZAR
+groso2  SHA256:REEMPLAZAR

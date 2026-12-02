@@ -1,0 +1,75 @@
+#Prometheus guarda las métricas como series de tiempo
+#Cada 10 s va al Collector en el puerto 8889 y lee (scrape) las métricas que le enviaron los
+#servicios, y Grafana le pregunta con PromQL
+#Los datos van en un emptyDir, así que si el Pod se recrea se pierden, lo que basta para la demo
+#Interfaz en http://localhost:9090 con kubectl port-forward svc/prometheus 9090:9090
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prometheus-config
+data:
+  prometheus.yml: |
+    global:
+      scrape_interval: 10s
+    scrape_configs:
+    - job_name: otel-collector
+      #honor_labels respeta las etiquetas que pone el Collector, así job es el servicio (scan, machines
+      #y los demás) e instance es el nombre del Pod, en lugar de otel-collector y la IP del Collector
+      honor_labels: true
+      static_configs:
+      - targets: ["otel-collector:8889"]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prometheus
+  labels:
+    app: prometheus
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: prometheus
+  template:
+    metadata:
+      labels:
+        app: prometheus
+    spec:
+      containers:
+      - name: prometheus
+        image: prom/prometheus:v3.16.0
+        args:
+        - --config.file=/etc/prometheus/prometheus.yml
+        - --storage.tsdb.path=/prometheus
+        - --storage.tsdb.retention.time=2d
+        ports:
+        - containerPort: 9090
+        readinessProbe:
+          httpGet:
+            path: /-/ready
+            port: 9090
+          periodSeconds: 10
+        volumeMounts:
+        - name: config
+          mountPath: /etc/prometheus
+          readOnly: true
+        - name: data
+          mountPath: /prometheus
+      volumes:
+      - name: config
+        configMap:
+          name: prometheus-config
+      - name: data
+        emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: prometheus
+spec:
+  type: ClusterIP
+  selector:
+    app: prometheus
+  ports:
+  - port: 9090
+    targetPort: 9090

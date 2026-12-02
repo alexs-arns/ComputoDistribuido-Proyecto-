@@ -1,0 +1,15 @@
+#Contexto de build de los servicios Go (raíz del proyecto), donde solo se necesita el código Go
+data_machines/
+frontend/
+haproxy/
+nginx-gateway/
+api/
+*.md
+*.txt
+
+#Llaves privadas del mTLS (certs.sh), que no deben quedar dentro de ninguna imagen
+certs/
+
+#Inventario, llave SSH y scripts del host del laboratorio de VMs
+#Los Pods los reciben por ConfigMap y Secret (kubernetes_flow.sh), y los scripts de las VMs van embebidos en labssh/
+lab/

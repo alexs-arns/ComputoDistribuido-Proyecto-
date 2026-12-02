@@ -1,0 +1,16 @@
+#Configuración del laboratorio de VMs que leen scan, hardening y machines (envFrom, opcional)
+#Los archivos (inventory.json, signatures.json, id_ed25519 y hostkeys.txt) no van aquí, porque
+#kubernetes_flow.sh los crea como ConfigMap lab-inventory y Secret lab-ssh-secret, y se montan
+#juntos en /etc/c2/lab con un volumen proyectado
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: lab-config
+data:
+  #vms usa Groso1 y Groso2 por SSH, y folders usa las carpetas de data_machines/
+  #Para cambiar de modo se edita este valor y se vuelve a correr make deploy
+  LAB_MODE: "vms"
+  #Con true, hardening contiene la VM por sí solo al consumir un MalwareScanCompleted malicioso
+  AUTO_CONTAIN: "true"
+  #Ruta donde están montados los archivos del laboratorio dentro del Pod
+  LAB_DIR: "/etc/c2/lab"

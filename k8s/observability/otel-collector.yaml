@@ -1,0 +1,123 @@
+#OpenTelemetry Collector, el centro de distribución de la telemetría
+#Los servicios Go le envían todo por OTLP (gRPC en el puerto 4317) y él lo reparte, las trazas a
+#Jaeger por OTLP gRPC, las métricas a Prometheus, que las lee del puerto 8889 (scrape), y los logs
+#a Loki por OTLP HTTP en /otlp
+#Así los servicios no saben nada de Jaeger, Prometheus ni Loki
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: otel-collector-config
+data:
+  config.yaml: |
+    #Paso 1, por dónde entran los datos
+    receivers:
+      otlp:
+        protocols:
+          grpc:
+            endpoint: 0.0.0.0:4317   #Los servicios Go (OTEL_EXPORTER_OTLP_ENDPOINT)
+          http:
+            endpoint: 0.0.0.0:4318
+
+    #Paso 2, qué se les hace en el camino
+    processors:
+      memory_limiter:                #Si el Collector se acerca a este límite rechaza datos en vez de caerse
+        check_interval: 1s
+        limit_mib: 200
+      batch: {}                      #Junta los datos y los envía en grupos, con menos conexiones
+
+    #Paso 3, a dónde salen los datos
+    #En esta versión (0.165) los exportadores se llaman otlp_grpc y otlp_http
+    exporters:
+      otlp_grpc/jaeger:
+        endpoint: jaeger:4317
+        tls:
+          insecure: true             #Sin TLS, la telemetría no lleva mTLS
+      prometheus:
+        endpoint: 0.0.0.0:8889
+        #El exportador convierte service.name en la etiqueta job (scan, machines y los demás) y
+        #service.instance.id en instance (el nombre del Pod), con lo que el dashboard separa las 3 réplicas
+        #La opción resource_to_telemetry_conversion copiaría además todos los atributos como etiquetas,
+        #pero no hace falta y en esta versión está marcada como obsoleta
+      otlp_http/loki:
+        endpoint: http://loki:3100/otlp   #Loki 3 recibe logs OTLP directamente
+
+    extensions:
+      health_check:                  #Responde en el puerto 13133 si el Collector está bien (readinessProbe)
+        endpoint: 0.0.0.0:13133
+
+    #Paso 4, las 3 tuberías, una por pilar
+    service:
+      extensions: [health_check]
+      pipelines:
+        traces:
+          receivers: [otlp]
+          processors: [memory_limiter, batch]
+          exporters: [otlp_grpc/jaeger]
+        metrics:
+          receivers: [otlp]
+          processors: [memory_limiter, batch]
+          exporters: [prometheus]
+        logs:
+          receivers: [otlp]
+          processors: [memory_limiter, batch]
+          exporters: [otlp_http/loki]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: otel-collector
+  labels:
+    app: otel-collector
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: otel-collector
+  template:
+    metadata:
+      labels:
+        app: otel-collector
+    spec:
+      containers:
+      - name: otel-collector
+        image: otel/opentelemetry-collector-contrib:0.165.0
+        args: ["--config=/etc/otelcol/config.yaml"]
+        ports:
+        - containerPort: 4317
+          name: otlp-grpc
+        - containerPort: 4318
+          name: otlp-http
+        - containerPort: 8889
+          name: metrics
+        readinessProbe:
+          httpGet:
+            path: /
+            port: 13133
+          periodSeconds: 10
+        volumeMounts:
+        - name: config
+          mountPath: /etc/otelcol
+          readOnly: true
+      volumes:
+      - name: config
+        configMap:
+          name: otel-collector-config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: otel-collector
+spec:
+  type: ClusterIP
+  selector:
+    app: otel-collector
+  ports:
+  - name: otlp-grpc
+    port: 4317
+    targetPort: 4317
+  - name: otlp-http
+    port: 4318
+    targetPort: 4318
+  - name: metrics       #Prometheus lee aquí las métricas de los servicios
+    port: 8889
+    targetPort: 8889

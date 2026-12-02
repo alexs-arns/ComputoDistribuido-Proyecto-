@@ -1,0 +1,137 @@
+#machines, servicio gRPC, único dueño de la base de datos y consumidor de Kafka (grupo machines-service)
+#El Deployment con 3 réplicas crea un ReplicaSet, y el ReplicaSet mantiene siempre 3 Pods
+#Equivale a machines-1, machines-2 y machines-3 de docker-compose
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: machines
+  labels:
+    app: machines
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: machines
+  template:
+    metadata:
+      labels:
+        app: machines
+    spec:
+      #Equivalente de depends_on, este contenedor corre antes que el servicio y no termina hasta que
+      #Postgres y Kafka aceptan conexiones, porque sus Services solo responden cuando pasan su readinessProbe
+      #Sin esto el servicio arrancaría, fallaría y Kubernetes lo reiniciaría con esperas cada vez más largas
+      initContainers:
+      - name: wait-for-deps
+        image: busybox:1.37.0
+        command: ["sh", "-c", "until nc -z -w 2 postgres 5432 && nc -z -w 2 kafka 9092; do echo 'esperando a postgres y kafka...'; sleep 2; done"]
+      containers:
+      - name: machines
+        image: c2-machines:latest
+        imagePullPolicy: Never #Imagen construida dentro de Minikube con make build_machines
+        ports:
+        - containerPort: 50051
+          name: grpc       #RPC de c2.MachinesService con mTLS
+        - containerPort: 50052
+          name: health     #Solo grpc.health.v1, sin TLS, para las probes
+        env:
+        #Con la Downward API, INSTANCE_ID toma el nombre del Pod, por ejemplo machines-7d9c8b6f4-x2k8p
+        #Es lo que se ve en la cabecera x-instance-id y en el log de Nginx
+        - name: INSTANCE_ID
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
+        - name: DB_HOST
+          value: postgres
+        - name: DB_USER
+          valueFrom:
+            secretKeyRef:
+              name: postgres-secret
+              key: POSTGRES_USER
+        - name: DB_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: postgres-secret
+              key: POSTGRES_PASSWORD
+        - name: DB_NAME
+          valueFrom:
+            secretKeyRef:
+              name: postgres-secret
+              key: POSTGRES_DB
+        - name: KAFKA_BROKER
+          value: kafka:9092
+        #mTLS hacia Kafka con el mismo certificado, la identidad del servicio, que usa en gRPC
+        - name: KAFKA_TLS_DIR
+          value: /etc/ssl/certs/grpc
+        #Destino de trazas, métricas y logs (OTLP por gRPC, sin TLS)
+        #Sin esta variable, como en docker-compose, common.InitTelemetry no hace nada
+        - name: OTEL_EXPORTER_OTLP_ENDPOINT
+          value: http://otel-collector:4317
+        #mTLS, con esta variable common.ServeGRPC exige certificado de cliente en el puerto 50051
+        #Los certificados vienen del Secret montado abajo
+        - name: GRPC_TLS_DIR
+          value: /etc/ssl/certs/grpc
+        #CONSUL_HTTP_ADDR no se define, y sin ella el código no usa Consul (common.RegisterWithConsul)
+        #Con LAB_MODE en vms, machines agrega a la tabla las VMs de inventory.json
+        #Es opcional, así que el Pod arranca igual si el ConfigMap no existe
+        envFrom:
+        - configMapRef:
+            name: lab-config
+            optional: true
+        #
+        #Health check con el servicio estándar grpc.health.v1.Health, el mismo que consulta Consul en docker-compose
+        #Va al puerto 50052 sin TLS porque la probe grpc de Kubernetes no habla TLS y el puerto 50051 exige mTLS
+        #Si falla la readiness, el Pod sale del Service y del DNS que consulta Nginx, pero no se reinicia
+        readinessProbe:
+          grpc:
+            port: 50052
+          periodSeconds: 5
+          timeoutSeconds: 2
+        #Si la liveness falla 3 veces seguidas, Kubernetes reinicia el contenedor
+        livenessProbe:
+          grpc:
+            port: 50052
+          initialDelaySeconds: 10
+          periodSeconds: 10
+          timeoutSeconds: 2
+          failureThreshold: 3
+        #Al borrar el Pod primero se esperan 5 s para que Nginx deje de verlo en el DNS, y luego llega
+        #SIGTERM, con lo que el código hace GracefulStop y sale del consumer group de Kafka
+        lifecycle:
+          preStop:
+            sleep:
+              seconds: 5
+        volumeMounts:
+        - name: tls-certs
+          mountPath: /etc/ssl/certs/grpc
+          readOnly: true
+        - name: lab-inventory
+          mountPath: /etc/c2/lab #Solo inventory.json y signatures.json
+          readOnly: true
+      volumes:
+      #Secret con tls.crt, tls.key (identidad machines) y ca.crt, creado por kubernetes_flow.sh desde certs/
+      - name: tls-certs
+        secret:
+          secretName: grpc-machines-secret
+      #Laboratorio de VMs, solo con el ConfigMap del inventario
+      #A diferencia de scan y hardening no se monta el Secret lab-ssh-secret, porque machines nunca entra a las VMs (mínimo privilegio)
+      - name: lab-inventory
+        configMap:
+          name: lab-inventory
+          optional: true
+---
+#Service headless (clusterIP None), sin IP virtual
+#Su nombre DNS machines.default.svc.cluster.local devuelve directamente las IPs de los Pods listos
+#Nginx consulta ese DNS cada 5 s para armar su upstream, como consul-template con Consul en docker-compose
+apiVersion: v1
+kind: Service
+metadata:
+  name: machines
+spec:
+  clusterIP: None
+  selector:
+    app: machines
+  ports:
+  - name: grpc
+    port: 50051
+    targetPort: 50051
+    protocol: TCP

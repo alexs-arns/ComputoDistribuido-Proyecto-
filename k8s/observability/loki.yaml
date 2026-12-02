@@ -1,0 +1,92 @@
+#Loki guarda los logs, que recibe del Collector por OTLP en /otlp, y Grafana le pregunta con LogQL,
+#por ejemplo con {service_name="scan"}
+#Usa el modo de un solo binario y disco local (emptyDir), así que si el Pod se recrea los logs se
+#pierden, lo que basta para la demo, y kubectl logs sigue teniendo los recientes
+#Loki guarda trace_id y span_id de cada log como structured metadata, que Grafana usa para saltar
+#de un log a su traza en Jaeger
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: loki-config
+data:
+  config.yaml: |
+    auth_enabled: false            #Un solo inquilino (tenant) sin autenticación
+    server:
+      http_listen_port: 3100
+      grpc_listen_port: 9096
+    common:
+      instance_addr: 127.0.0.1
+      path_prefix: /loki
+      storage:
+        filesystem:
+          chunks_directory: /loki/chunks
+          rules_directory: /loki/rules
+      replication_factor: 1
+      ring:
+        kvstore:
+          store: inmemory
+    schema_config:
+      configs:
+      - from: "2024-01-01"
+        store: tsdb
+        object_store: filesystem
+        schema: v13                  #Necesario para structured metadata y para OTLP
+        index:
+          prefix: index_
+          period: 24h
+    limits_config:
+      allow_structured_metadata: true
+    analytics:
+      reporting_enabled: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: loki
+  labels:
+    app: loki
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: loki
+  template:
+    metadata:
+      labels:
+        app: loki
+    spec:
+      containers:
+      - name: loki
+        image: grafana/loki:3.6.21
+        args: ["-config.file=/etc/loki/config.yaml"]
+        ports:
+        - containerPort: 3100
+        readinessProbe:
+          httpGet:
+            path: /ready
+            port: 3100
+          periodSeconds: 10
+        volumeMounts:
+        - name: config
+          mountPath: /etc/loki
+          readOnly: true
+        - name: data
+          mountPath: /loki
+      volumes:
+      - name: config
+        configMap:
+          name: loki-config
+      - name: data
+        emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: loki
+spec:
+  type: ClusterIP
+  selector:
+    app: loki
+  ports:
+  - port: 3100
+    targetPort: 3100

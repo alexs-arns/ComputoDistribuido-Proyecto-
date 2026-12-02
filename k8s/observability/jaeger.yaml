@@ -1,0 +1,52 @@
+#Jaeger v2 todo en uno, que recibe trazas por OTLP desde el Collector y las muestra en su interfaz web
+#Guarda las trazas en memoria, así que si el Pod se reinicia se pierden, lo que basta para la demo
+#Interfaz en http://localhost:16686 con kubectl port-forward svc/jaeger 16686:16686
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: jaeger
+  labels:
+    app: jaeger
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: jaeger
+  template:
+    metadata:
+      labels:
+        app: jaeger
+    spec:
+      containers:
+      - name: jaeger
+        #Sin argumentos usa la configuración todo en uno con memoria
+        #Versión 2.20.0 a propósito, porque desde la 2.21 Jaeger solo deja la API /api/v3, y el
+        #datasource Jaeger de Grafana 13.2 todavía usa /api/services y /api/traces
+        #La 2.20.0 responde /api/services, mientras que la 2.21.0, la 2.22.0 y la 2.23.0 dan 404
+        image: jaegertracing/jaeger:2.20.0
+        ports:
+        - containerPort: 16686
+          name: ui
+        - containerPort: 4317
+          name: otlp-grpc
+        readinessProbe:
+          httpGet:
+            path: /
+            port: 16686
+          periodSeconds: 10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: jaeger
+spec:
+  type: ClusterIP
+  selector:
+    app: jaeger
+  ports:
+  - name: ui            #Interfaz web y API que usa Grafana
+    port: 16686
+    targetPort: 16686
+  - name: otlp-grpc     #Puerto al que envía el Collector
+    port: 4317
+    targetPort: 4317

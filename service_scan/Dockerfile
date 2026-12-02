@@ -1,13 +1,21 @@
-FROM golang:alpine AS build
+#Se construye desde la raíz del proyecto (build.context con punto en docker-compose.yml) para poder
+#copiar el go.mod único, el código generado de gRPC (proto_gen/), common/ y Kafka (events/ y kafkax/)
+FROM golang:1.26-alpine AS build
 WORKDIR /app
+#Primero solo las dependencias, para que Docker las reutilice entre builds
+COPY go.mod go.sum ./
+RUN go mod download
+COPY proto_gen/ proto_gen/
+COPY common/ common/
+COPY events/ events/
+COPY kafkax/ kafkax/
+#Cliente SSH del laboratorio de VMs y scripts embebidos con go:embed
+COPY labssh/ labssh/
+COPY service_scan/ service_scan/
+RUN go build -o /app/main ./service_scan
 
-RUN go mod init service_scan
-RUN go get github.com/lib/pq
-
-COPY main.go .
-
-RUN go build -o main .
-
-EXPOSE 8080
-
+FROM alpine:latest
+WORKDIR /app
+COPY --from=build /app/main .
+EXPOSE 50051
 CMD ["./main"]

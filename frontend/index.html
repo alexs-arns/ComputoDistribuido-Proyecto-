@@ -10,10 +10,12 @@
 
     <header>
         <h1>CyberSec Orchestrator Dashboard</h1>
+        <!--Modo en el que corren scan y hardening, tomado de GET /api/lab/status-->
+        <span id="lab-mode" class="mode-tag">LAB: ...</span>
     </header>
 
     <div class="container">
-        <!-- Pestañas -->
+        <!--Pestañas-->
         <div class="tabs">
             <button class="tab-btn active" onclick="openTab(event, 'tab-dashboard')">Dashboard</button>
             <button class="tab-btn" onclick="openTab(event, 'tab-dlp')">Escaneo DLP</button>
@@ -21,54 +23,63 @@
             <button class="tab-btn" onclick="openTab(event, 'tab-hardening')">Hardening</button>
         </div>
 
-        <!-- Dashboard -->
+        <!--Dashboard-->
         <div id="tab-dashboard" class="tab-content active">
             <h2>Estado de las Máquinas</h2>
             <button class="action-btn" onclick="loadMachines()">Actualizar Datos</button>
+            <!--Controles del laboratorio, visibles solo en modo vms con la clase lab-only de style.css-->
+            <button class="action-btn lab-only" id="lab-check-btn" onclick="loadLabStatus()">Probar conexión</button>
+            <button class="action-btn danger-btn lab-only" id="lab-reset-btn" onclick="resetLab()">Reiniciar laboratorio</button>
+            <label class="auto-refresh"><input type="checkbox" id="auto-refresh" checked> Actualizar cada 5 s</label>
+            <div id="lab-reset-result" class="result-box"></div>
             <table id="machines-table">
                 <thead>
                     <tr>
                         <th>Machine ID</th>
-                        <th>Estado (Bloqueo)</th>
+                        <th class="lab-only">Conexión</th>
+                        <th id="blocked-header">Estado (Bloqueo)</th>
                         <th>Datos Confidenciales (DLP)</th>
                         <th>Estado Hardening</th>
                     </tr>
                 </thead>
                 <tbody>
-                    <!-- Inyección  datos JS -->
+                    <!--Filas generadas desde JavaScript-->
                 </tbody>
             </table>
+            <p class="table-note"><small id="last-update"></small></p>
         </div>
 
-        <!-- Pestaña - Escaneo DLP -->
+        <!--Pestaña de escaneo DLP-->
         <div id="tab-dlp" class="tab-content">
             <h2>Prevención de Pérdida de Datos (DLP)</h2>
             <p>Busca números de tarjetas de crédito no enmascarados en los archivos de la máquina.</p>
+            <p class="lab-only"><small>Modo vms: busca dentro de la VM por SSH, valida cada número con Luhn y solo muestra los números enmascarados.</small></p>
             <div class="action-group">
-                <input type="text" id="dlp-machine-id" placeholder="Ej: machine_1" value="machine_1">
+                <input type="text" id="dlp-machine-id" placeholder="Ej: groso1" value="machine_1">
                 <button class="action-btn" onclick="runScan('dlp')">Iniciar Escaneo DLP</button>
             </div>
             <div id="dlp-result" class="result-box"></div>
         </div>
 
-        <!-- Pestaña - Escaneo Malware -->
+        <!--Pestaña de escaneo de malware-->
         <div id="tab-malware" class="tab-content">
             <h2>Escaneo de Malware (SHA-256)</h2>
             <p>Verifica si existen archivos maliciosos comparando sus firmas criptográficas.</p>
+            <p class="lab-only"><small>Modo vms: si encuentra una firma, hardening pone el archivo en cuarentena y aísla la VM (evento de Kafka). Aquí se espera esa confirmación.</small></p>
             <div class="action-group">
-                <input type="text" id="malware-machine-id" placeholder="Ej: machine_1" value="machine_1">
+                <input type="text" id="malware-machine-id" placeholder="Ej: groso1" value="machine_1">
                 <button class="action-btn" onclick="runScan('malware')">Iniciar Escaneo Malware</button>
             </div>
             <div id="malware-result" class="result-box"></div>
         </div>
 
-        <!-- Pestaña - Hardening -->
+        <!--Pestaña de hardening-->
         <div id="tab-hardening" class="tab-content">
             <h2>Auditoría y Corrección de Hardening</h2>
-            <p>Verifica y corrige automáticamente configuraciones inseguras en el archivo config.json.</p>
+            <p id="hardening-description">Verifica y corrige automáticamente configuraciones inseguras en el archivo config.json.</p>
             <div class="action-group">
-                <input type="text" id="hardening-machine-id" placeholder="Ej: machine_2" value="machine_2">
-                <button class="action-btn" onclick="runHardening()">Aplicar Hardening</button>
+                <input type="text" id="hardening-machine-id" placeholder="Ej: groso2" value="machine_2">
+                <button class="action-btn" id="hardening-btn" onclick="runHardening()">Aplicar Hardening</button>
             </div>
             <div id="hardening-result" class="result-box"></div>
         </div>
@@ -77,7 +88,13 @@
     <script>
         const API_BASE = 'http://localhost:8000/api';
 
-        // Lógica de Pestañas
+        //Estado de la página, donde labMode viene de GET /api/lab/status y vale vms, folders o null si no hubo respuesta
+        let labMode = null;
+        let machines = [];    //Última respuesta de GET /api/machines, que viene de la base de datos a través de machines
+        let labStatus = {};   //Conexión de cada máquina según la última prueba de conexión (CheckLab)
+        let bastion = null;   //Bastión GrosoGW, fila informativa que no se administra
+
+        //Lógica de pestañas
         function openTab(evt, tabId) {
             const tabContents = document.getElementsByClassName("tab-content");
             for (let i = 0; i < tabContents.length; i++) {
@@ -89,101 +106,352 @@
             }
             document.getElementById(tabId).classList.add("active");
             evt.currentTarget.classList.add("active");
-            
-            // Si abrimos el dashboard, cargamos los datos
+
+            //Al abrir el Dashboard se cargan los datos
             if(tabId === 'tab-dashboard') {
                 loadMachines();
             }
         }
 
-        // Cargar Máquinas
-        async function loadMachines() {
-            const tbody = document.querySelector("#machines-table tbody");
-            tbody.innerHTML = '<tr><td colspan="4">Cargando...</td></tr>';
-            try {
-                const response = await fetch(`${API_BASE}/machines`);
-                if (!response.ok) throw new Error("No se pudo conectar con el API");
-                const machines = await response.json();
-                
-                tbody.innerHTML = '';
-                machines.forEach(m => {
-                    const blockBadge = m.is_blocked ? '<span class="badge danger">Bloqueada</span>' : '<span class="badge safe">Activa</span>';
-                    const dlpBadge = m.has_confidential_data ? '<span class="badge danger">Detectados</span>' : '<span class="badge safe">Limpio</span>';
-                    
-                    let hardBadge = '<span class="badge warning">Pendiente</span>';
-                    if(m.hardening_status === 'OK') hardBadge = '<span class="badge safe">OK</span>';
+        //Texto del backend dentro de HTML sin que se interprete como etiquetas
+        function escapeHTML(text) {
+            const div = document.createElement('div');
+            div.textContent = text;
+            return div.innerHTML;
+        }
 
-                    tbody.innerHTML += `
-                        <tr>
-                            <td><strong>${m.id}</strong></td>
-                            <td>${blockBadge}</td>
-                            <td>${dlpBadge}</td>
-                            <td>${hardBadge}</td>
-                        </tr>
-                    `;
-                });
-            } catch (error) {
-                console.error(error);
-                tbody.innerHTML = '<tr><td colspan="4" style="color:red;">Error al cargar las máquinas. Revisa que el backend esté corriendo.</td></tr>';
+        //-------------------- Modo del laboratorio --------------------
+
+        //Ajuste de la página al modo, con la etiqueta del encabezado, las columnas y botones del laboratorio
+        //(clase lab-only de style.css) y los valores por defecto de los campos (groso1 y groso2 o machine_1 y machine_2)
+        function applyMode(mode) {
+            const first = labMode === null;
+            labMode = mode;
+            document.body.classList.toggle('mode-vms', mode === 'vms');
+            const tag = document.getElementById('lab-mode');
+            tag.textContent = mode ? `LAB: ${mode}` : 'LAB: ?';
+            tag.title = mode === 'vms' ? 'scan y hardening trabajan sobre las VMs groso1 y groso2 (SSH por el bastión)'
+                                       : 'scan y hardening trabajan sobre las carpetas de data_machines/';
+            document.getElementById('blocked-header').textContent = mode === 'vms' ? 'Aislamiento' : 'Estado (Bloqueo)';
+            document.getElementById('hardening-description').textContent = mode === 'vms'
+                ? 'Revisa y corrige 9 controles reales de la VM por SSH (SSH, firewall, servicios, kernel, contraseñas, actualizaciones y permisos).'
+                : 'Verifica y corrige automáticamente configuraciones inseguras en el archivo config.json.';
+            if (first && mode) {
+                const vms = mode === 'vms';
+                document.getElementById('dlp-machine-id').value = vms ? 'groso1' : 'machine_1';
+                document.getElementById('malware-machine-id').value = vms ? 'groso1' : 'machine_1';
+                document.getElementById('hardening-machine-id').value = vms ? 'groso2' : 'machine_2';
             }
         }
 
-        // Ejecutar Escaneos
+        //Ruta GET /api/lab/status, que llama a HardeningService.CheckLab y trae el modo, la IP y la conexión de cada VM y del bastión
+        //En modo vms entra por SSH a las VMs y tarda unos 0.2 s, o hasta 8 s si una está apagada, por eso no
+        //se llama en el refresco automático, solo al abrir la página y con el botón Probar conexión
+        async function loadLabStatus() {
+            const btn = document.getElementById('lab-check-btn');
+            btn.disabled = true;
+            btn.textContent = 'Probando...';
+            try {
+                const response = await fetch(`${API_BASE}/lab/status`);
+                if (!response.ok) throw new Error(await response.text());
+                const data = await response.json();
+                labStatus = {};
+                data.machines.forEach(m => labStatus[m.machine_id] = m);
+                bastion = data.bastion || null;
+                applyMode(data.lab_mode);
+            } catch (error) {
+                console.error(error);
+                if (labMode === null) applyMode(null);
+            } finally {
+                btn.disabled = false;
+                btn.textContent = 'Probar conexión';
+                renderMachines();
+            }
+        }
+
+        //-------------------- Dashboard --------------------
+
+        //Carga de máquinas, donde silent indica el refresco automático sin el texto Cargando que hace parpadear la tabla
+        async function loadMachines(silent = false) {
+            const tbody = document.querySelector("#machines-table tbody");
+            if (!silent) tbody.innerHTML = '<tr><td colspan="5">Cargando...</td></tr>';
+            try {
+                const response = await fetch(`${API_BASE}/machines`);
+                if (!response.ok) throw new Error("No se pudo conectar con el API");
+                machines = await response.json();
+                renderMachines();
+                document.getElementById('last-update').textContent = `Actualizado: ${new Date().toLocaleTimeString()}`;
+            } catch (error) {
+                console.error(error);
+                machines = [];
+                tbody.innerHTML = '<tr><td colspan="5" style="color:red;">Error al cargar las máquinas. Revisa que el backend esté corriendo.</td></tr>';
+            }
+        }
+
+        //Punto verde o rojo de la columna Conexión, según la última llamada a CheckLab
+        function connectionCell(st) {
+            if (!st) return '<span class="dot gray"></span> <small>sin probar</small>';
+            if (st.reachable) {
+                const info = [st.hostname, st.kernel].filter(Boolean).join(' · ');
+                return `<span class="dot green" title="${escapeHTML(info)}"></span> ${st.latency_ms} ms`;
+            }
+            return `<span class="dot red"></span> sin conexión<br><small class="conn-error">${escapeHTML(st.error || '')}</small>`;
+        }
+
+        function renderMachines() {
+            const tbody = document.querySelector("#machines-table tbody");
+            if (!machines.length) return; //Todavía no llega GET /api/machines, o falló y ya se mostró el error
+            let rows = '';
+
+            //Fila informativa del bastión, sin botones porque no se administra
+            if (labMode === 'vms' && bastion) {
+                rows += `
+                    <tr class="bastion-row">
+                        <td><strong>${escapeHTML(bastion.machine_id)}</strong><br><small>${escapeHTML(bastion.ip)}</small></td>
+                        <td class="lab-only">${connectionCell(bastion)}</td>
+                        <td colspan="3"><em>Bastión (no administrado): la única entrada SSH de la plataforma a la red interna</em></td>
+                    </tr>`;
+            }
+
+            machines.forEach(m => {
+                const st = labStatus[m.id];
+                const ip = st ? `<br><small>${escapeHTML(st.ip)}</small>` : '';
+
+                //En modo vms is_blocked significa aislada por la plataforma y se puede liberar desde aquí
+                let blockBadge = '<span class="badge safe">Activa</span>';
+                if (m.is_blocked) {
+                    blockBadge = labMode === 'vms'
+                        ? `<span class="badge danger">Aislada</span> <button class="small-btn" data-id="${escapeHTML(m.id)}" onclick="releaseMachine(this.dataset.id)">Liberar</button>`
+                        : '<span class="badge danger">Bloqueada</span>';
+                }
+                const dlpBadge = m.has_confidential_data ? '<span class="badge danger">Detectados</span>' : '<span class="badge safe">Limpio</span>';
+
+                let hardBadge = '<span class="badge warning">Pendiente</span>';
+                if(m.hardening_status === 'OK') hardBadge = '<span class="badge safe">OK</span>';
+                if (m.hardening_total > 0) { //En modo vms se muestra el puntaje de los controles, por ejemplo 7/9
+                    hardBadge = (m.hardening_status === 'OK' ? '<span class="badge safe">OK</span>' : '<span class="badge warning">FAIL</span>')
+                              + ` ${m.hardening_score}/${m.hardening_total}`;
+                }
+
+                rows += `
+                    <tr>
+                        <td><strong>${escapeHTML(m.id)}</strong>${ip}</td>
+                        <td class="lab-only">${connectionCell(st)}</td>
+                        <td>${blockBadge}</td>
+                        <td>${dlpBadge}</td>
+                        <td>${hardBadge}</td>
+                    </tr>
+                `;
+            });
+            tbody.innerHTML = rows;
+        }
+
+        //Refresco automático cada 5 s, solo con el Dashboard abierto y la pestaña del navegador visible
+        //Así se ve la consistencia eventual, porque la base de datos cambia cuando machines consume el evento
+        setInterval(() => {
+            const dashboardOpen = document.getElementById('tab-dashboard').classList.contains('active');
+            if (document.getElementById('auto-refresh').checked && dashboardOpen && !document.hidden) {
+                loadMachines(true);
+            }
+        }, 5000);
+
+        //-------------------- Escaneos --------------------
+
+        //Ejecución de escaneos
         async function runScan(type) {
             const machineId = document.getElementById(`${type}-machine-id`).value;
             const resultBox = document.getElementById(`${type}-result`);
             resultBox.style.display = 'block';
-            resultBox.className = 'result-box'; // Reset classes
+            resultBox.className = 'result-box'; //Se reinician las clases
             resultBox.innerHTML = 'Escaneando... por favor espera.';
+            const start = performance.now(); //Inicio para medir el tiempo de aislamiento
+
+            //Con malware en modo vms se revisa si la máquina ya estaba aislada, para no medir un aislamiento anterior
+            let wasBlocked = false;
+            if (type === 'malware' && labMode === 'vms') {
+                try {
+                    const r = await fetch(`${API_BASE}/machines/${encodeURIComponent(machineId)}`);
+                    if (r.ok) wasBlocked = (await r.json()).is_blocked;
+                } catch (error) { /*Si falla, el escaneo mostrará el error*/ }
+            }
 
             try {
-                const response = await fetch(`${API_BASE}/scan/${type}/${machineId}`, {
+                const response = await fetch(`${API_BASE}/scan/${type}/${encodeURIComponent(machineId)}`, {
                     method: 'POST'
                 });
-                
+
+                //fetch no lanza error con un 404 o 500, así que se revisa aparte, y el cuerpo del error viene en texto, no en JSON
+                if (!response.ok) {
+                    resultBox.classList.add('error');
+                    resultBox.innerHTML = `Error ${response.status}: ${escapeHTML(await response.text())}`;
+                    return;
+                }
+
                 const data = await response.json();
-                
+
                 if (data.detected) {
                     resultBox.classList.add('error');
                 } else {
                     resultBox.classList.add('success');
                 }
-                
-                resultBox.innerHTML = `<strong>Resultado:</strong> ${data.message} <br>
-                                       <small>Archivos analizados: ${data.scanned_files ? data.scanned_files.join(', ') : 'Ninguno'}</small>`;
-                
+
+                //Hallazgos con la ruta y la firma en malware, o con los números enmascarados en DLP
+                let findingsHTML = '';
+                if (data.findings && data.findings.length) {
+                    findingsHTML = '<ul class="findings">' + data.findings.map(f =>
+                        `<li><code>${escapeHTML(f.path)}</code>: ${escapeHTML(f.signature || f.detail || '')}</li>`).join('') + '</ul>';
+                }
+                const files = data.scanned_files || [];
+                const filesText = files.length > 5 ? `${files.length} (${files.slice(0, 5).join(', ')}, ...)` : (files.join(', ') || 'Ninguno');
+                resultBox.innerHTML = `<strong>Resultado:</strong> ${escapeHTML(data.message)} ${findingsHTML}
+                                       <small>Archivos analizados: ${escapeHTML(filesText)}</small>`;
+
+                if (type === 'malware' && labMode === 'vms' && data.detected && !data.message.includes('AUTO_CONTAIN=false')) {
+                    watchContainment(machineId, start, wasBlocked, resultBox);
+                }
+
             } catch (error) {
                 resultBox.classList.add('error');
                 resultBox.innerHTML = `Error de conexión: No se pudo completar el escaneo.`;
             }
         }
 
-        // Ejecutar Hardening
+        //Espera de la contención, porque scan ya respondió y hardening la hace al consumir el evento de Kafka
+        //machines marca la máquina como bloqueada al consumir IncidentContained
+        //Se consulta la máquina cada 0.3 s, hasta 15 s, y se muestra cuánto tardó desde el clic
+        async function watchContainment(machineId, start, wasBlocked, resultBox) {
+            const line = document.createElement('div');
+            line.className = 'containment';
+            resultBox.appendChild(line);
+            if (wasBlocked) {
+                line.innerHTML = `ℹ ${escapeHTML(machineId)} ya estaba aislada antes de este escaneo.`;
+                return;
+            }
+            line.innerHTML = '⏳ Esperando la contención (scan → Kafka → hardening → Kafka → machines)...';
+            while (performance.now() - start < 15000) {
+                await new Promise(r => setTimeout(r, 300));
+                try {
+                    const r = await fetch(`${API_BASE}/machines/${encodeURIComponent(machineId)}`);
+                    if (r.ok && (await r.json()).is_blocked) {
+                        const secs = ((performance.now() - start) / 1000).toFixed(1);
+                        line.innerHTML = `🔒 <strong>${escapeHTML(machineId)} aislada en ${secs} s</strong>: archivo en cuarentena y red cortada (evento IncidentContained). Se libera desde el Dashboard.`;
+                        return;
+                    }
+                } catch (error) { /*Se vuelve a intentar en la siguiente vuelta*/ }
+            }
+            line.innerHTML = '✘ No llegó la confirmación del aislamiento en 15 s. Revisa: kubectl logs -l app=hardening --prefix | grep -i remediation';
+        }
+
+        //-------------------- Hardening --------------------
+
+        //Ejecución del hardening
         async function runHardening() {
             const machineId = document.getElementById('hardening-machine-id').value;
             const resultBox = document.getElementById('hardening-result');
+            const btn = document.getElementById('hardening-btn');
             resultBox.style.display = 'block';
             resultBox.className = 'result-box';
             resultBox.innerHTML = 'Auditando y aplicando políticas...';
+            btn.disabled = true;
 
             try {
-                const response = await fetch(`${API_BASE}/hardening/${machineId}`, {
+                const response = await fetch(`${API_BASE}/hardening/${encodeURIComponent(machineId)}`, {
                     method: 'POST'
                 });
-                
+
+                //fetch no lanza error con un 404 o 500, así que se revisa aparte, y el cuerpo del error viene en texto, no en JSON
+                if (!response.ok) {
+                    resultBox.classList.add('error');
+                    resultBox.innerHTML = `Error ${response.status}: ${escapeHTML(await response.text())}`;
+                    return;
+                }
+
                 const data = await response.json();
-                
-                resultBox.classList.add('success');
-                resultBox.innerHTML = `<strong>Resultado:</strong> ${data.message}`;
-                
+
+                //En modo vms el estado es OK solo con 9/9, y si algo sigue fallando la caja queda en rojo
+                resultBox.classList.add(data.status === 'OK' ? 'success' : 'error');
+                resultBox.innerHTML = `<strong>Resultado:</strong> ${escapeHTML(data.message)}` + controlsTable(data.controls);
+
             } catch (error) {
                 resultBox.classList.add('error');
                 resultBox.innerHTML = `Error de conexión: No se pudo aplicar el Hardening.`;
+            } finally {
+                btn.disabled = false;
             }
         }
 
-        // Cargar máquinas al iniciar
-        window.onload = loadMachines;
+        //Tabla antes y después de los 9 controles, solo en modo vms porque en folders no viene controls
+        function controlsTable(controls) {
+            if (!controls || !controls.length) return '';
+            const mark = ok => ok ? '<span class="mark ok">✓</span>' : '<span class="mark fail">✗</span>';
+            const rows = controls.map(c => `
+                <tr>
+                    <td><code>${escapeHTML(c.id)}</code></td>
+                    <td>${escapeHTML(c.title)}</td>
+                    <td>${mark(c.passed_before)}</td>
+                    <td>${mark(c.passed_after)}</td>
+                    <td><small>${escapeHTML(c.detail)}</small></td>
+                </tr>`).join('');
+            return `<table class="controls-table">
+                        <thead><tr><th>Control</th><th>Qué revisa</th><th>Antes</th><th>Después</th><th>Detalle (después)</th></tr></thead>
+                        <tbody>${rows}</tbody>
+                    </table>`;
+        }
+
+        //-------------------- Acciones del laboratorio --------------------
+
+        //Ruta POST /api/lab/reset, que llama a HardeningService.ResetLab
+        async function resetLab() {
+            if (!confirm('¿Reiniciar el laboratorio? groso1 y groso2 vuelven al escenario inicial (inseguro) y la tabla a 0/9.')) return;
+            const btn = document.getElementById('lab-reset-btn');
+            const resultBox = document.getElementById('lab-reset-result');
+            btn.disabled = true;
+            resultBox.style.display = 'block';
+            resultBox.className = 'result-box';
+            resultBox.innerHTML = 'Reiniciando las VMs en paralelo...';
+            try {
+                const response = await fetch(`${API_BASE}/lab/reset`, { method: 'POST' });
+                if (!response.ok) {
+                    resultBox.classList.add('error');
+                    resultBox.innerHTML = `Error ${response.status}: ${escapeHTML(await response.text())}`;
+                    return;
+                }
+                const data = await response.json();
+                const allOk = data.results.every(r => r.ok);
+                resultBox.classList.add(allOk ? 'success' : 'error');
+                resultBox.innerHTML = data.results.map(r => r.ok
+                    ? `✔ <strong>${escapeHTML(r.machine_id)}</strong>: reiniciada en ${(r.duration_ms / 1000).toFixed(1)} s`
+                    : `✘ <strong>${escapeHTML(r.machine_id)}</strong>: ${escapeHTML(r.error)}`).join('<br>');
+                setTimeout(loadMachines, 1000); //La base de datos se actualiza por Kafka (consistencia eventual)
+            } catch (error) {
+                resultBox.classList.add('error');
+                resultBox.innerHTML = 'Error de conexión: no se pudo reiniciar el laboratorio.';
+            } finally {
+                btn.disabled = false;
+            }
+        }
+
+        //Ruta POST /api/machines/{id}/release, que llama a HardeningService.ReleaseMachine
+        async function releaseMachine(id) {
+            try {
+                const response = await fetch(`${API_BASE}/machines/${encodeURIComponent(id)}/release`, { method: 'POST' });
+                if (!response.ok) {
+                    alert(`Error ${response.status}: ${await response.text()}`);
+                    return;
+                }
+                const data = await response.json();
+                alert(data.message);
+                setTimeout(loadMachines, 1000); //La base de datos se actualiza por Kafka con MachineReleased
+            } catch (error) {
+                alert('Error de conexión: no se pudo liberar la máquina.');
+            }
+        }
+
+        //Carga de las máquinas y del modo del laboratorio al iniciar, en paralelo para que la tabla no espere al SSH
+        window.onload = () => {
+            loadMachines();
+            loadLabStatus();
+        };
     </script>
 </body>
 </html>

@@ -1,0 +1,3 @@
+#Los scripts se ejecutan dentro de las VMs (Ubuntu), así que siempre van con finales de línea LF,
+#aunque el repositorio se clone en una PC con Windows
+*.sh text eol=lf

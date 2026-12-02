@@ -1,0 +1,140 @@
+#Plantilla de nginx.conf que procesa consul-template, donde cada bloque range service se reemplaza
+#por las réplicas sanas que Consul conoce en ese momento
+#Cuando cambia la lista, porque una réplica se registra, se da de baja o falla su health check, se
+#vuelve a generar /etc/nginx/nginx.conf y se ejecuta nginx -s reload
+
+#Dos puertas de entrada
+#Puerto 8000 para REST (navegador con fetch y JSON) hacia las réplicas de api-rest, que traduce REST a gRPC
+#Puerto 9000 para gRPC (api-rest, scan, hardening y grpcurl) hacia las réplicas de machines, scan y hardening
+
+events {}
+
+http {
+    #Log de cada petición con la réplica a la que fue (cabecera x-instance-id que pone el backend)
+    #y su IP, que sirve para demostrar el balanceo y el failover
+    #docker logs -f nginx-gateway-1
+    log_format gateway '$request -> $upstream_http_x_instance_id ($upstream_addr) status=$status';
+    access_log /dev/stdout gateway;
+
+    #Semáforo con un máximo de 10 peticiones atendiéndose a la vez en este gateway, y como hay 2
+    #gateways el sistema completo acepta hasta 20
+    #La clave es $server_name (gateway), igual para todas las peticiones, así que el límite es
+    #global para el gateway
+    #La petición número 11 no espera y se rechaza con 503, y en gRPC (HTTP/2) cada llamada
+    #simultánea cuenta como una conexión
+    limit_conn_zone $server_name zone=gateway_conns:1m;
+
+    #Cada upstream es un grupo de réplicas generado desde Consul
+    #least_conn envía cada petición a la réplica con menos conexiones activas
+    #max_fails y fail_timeout son el health check pasivo de Nginx, una segunda red de seguridad
+    #debajo de los health checks activos de Consul
+    #Si Consul no reporta ninguna réplica sana se usa un server de relleno marcado como down,
+    #porque Nginx exige al menos un server por upstream
+
+    #--- Upstream REST, el traductor api-rest ---
+    upstream api_rest_pool {
+        least_conn;
+        {{ range service "api-rest" }}
+        server {{ .Address }}:{{ .Port }} max_fails=3 fail_timeout=30s;
+        {{ else }}
+        server 127.0.0.1:65535 down;
+        {{ end }}
+    }
+
+    #--- Upstreams gRPC, los backends en el puerto 50051 ---
+    upstream machines_pool {
+        least_conn;
+        {{ range service "machines" }}
+        server {{ .Address }}:{{ .Port }} max_fails=3 fail_timeout=30s;
+        {{ else }}
+        server 127.0.0.1:65535 down;
+        {{ end }}
+    }
+
+    upstream hardening_pool {
+        least_conn;
+        {{ range service "hardening" }}
+        server {{ .Address }}:{{ .Port }} max_fails=3 fail_timeout=30s;
+        {{ else }}
+        server 127.0.0.1:65535 down;
+        {{ end }}
+    }
+
+    upstream scan_pool {
+        least_conn;
+        {{ range service "scan" }}
+        server {{ .Address }}:{{ .Port }} max_fails=3 fail_timeout=30s;
+        {{ else }}
+        server 127.0.0.1:65535 down;
+        {{ end }}
+    }
+
+    #--------------------- REST en el puerto 8000 ---------------------
+    server {
+        listen 8000;
+        server_name gateway;
+
+        limit_conn gateway_conns 10;
+
+        #CORS, porque el frontend en el puerto 80 llama al gateway en el puerto 8000, que es otro origen
+        #always agrega las cabeceras también en las respuestas de error (4xx y 5xx)
+        add_header Access-Control-Allow-Origin  "*" always;
+        add_header Access-Control-Allow-Methods "GET, POST, OPTIONS" always;
+        add_header Access-Control-Allow-Headers "Content-Type, Authorization" always;
+
+        #Preflight de CORS, que se responde aquí sin llegar a los backends
+        if ($request_method = OPTIONS) {
+            return 204;
+        }
+
+        #Si una réplica no acepta la conexión en 2 s, la petición se reintenta en la siguiente réplica
+        #(proxy_next_upstream, activo por defecto), lo que cubre los 5 a 10 s que tarda Consul en
+        #detectar una réplica caída sin aviso
+        proxy_connect_timeout 2s;
+
+        #Datos del cliente original para el backend
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        #Todas las rutas REST van al traductor, y proxy_pass sin "/" al final reenvía la ruta completa
+        #(/api/scan/dlp/machine_1), que es lo que espera api-rest
+        location /api/ {
+            proxy_pass http://api_rest_pool;
+        }
+
+        #El gateway responde directamente que está vivo, y HAProxy lo consulta cada 5 s
+        location = /heartbeat {
+            default_type text/plain;
+            return 200 "nginx gateway alive";
+        }
+    }
+
+    #--------------------- gRPC en el puerto 9000 ---------------------
+    server {
+        listen 9000;
+        http2 on; #gRPC funciona sobre HTTP/2
+        server_name gateway;
+
+        limit_conn gateway_conns 10;
+
+        #Equivalente gRPC de proxy_connect_timeout, con grpc_next_upstream activo por defecto
+        grpc_connect_timeout 2s;
+
+        #En gRPC la ruta es /<paquete>.<Servicio>/<Método>, por ejemplo /c2.ScanService/ScanDLP, así
+        #que se enruta por nombre de servicio, igual que en REST se enruta por /api/scan
+        #grpc_pass es el equivalente gRPC de proxy_pass
+        location /c2.MachinesService/ {
+            grpc_pass grpc://machines_pool;
+        }
+
+        location /c2.HardeningService/ {
+            grpc_pass grpc://hardening_pool;
+        }
+
+        location /c2.ScanService/ {
+            grpc_pass grpc://scan_pool;
+        }
+    }
+}

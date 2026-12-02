@@ -6,7 +6,7 @@ volumes:
   postgres_data:
 
 services:
-  # 1. Base de Datos (PostgreSQL)
+  #1. Base de datos (PostgreSQL), que solo usa machines como único dueño de los datos
   postgres:
     image: postgres:15-alpine
     container_name: c2_postgres
@@ -26,169 +26,304 @@ services:
       timeout: 5s
       retries: 5
 
-  # 2. Servicio Machines - Réplica 1
+  #1b. Consul para el descubrimiento de servicios
+  #Modo dev con un solo nodo, en memoria, sin persistencia ni ACLs
+  consul:
+    image: hashicorp/consul:latest
+    container_name: consul
+    command: "agent -dev -client=0.0.0.0 -ui"
+    ports:
+      - "8500:8500"   #API HTTP e interfaz web en http://localhost:8500/ui
+    networks:
+      - c2_network
+
+  #1c. Kafka como cola de mensajería asíncrona
+  #Un solo broker en modo KRaft (sin Zookeeper), y los tópicos los crean los servicios al arrancar
+  kafka:
+    image: apache/kafka:3.8.0
+    container_name: kafka
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      #Los servicios corren en Docker, así que Kafka debe anunciar su nombre en la red de Docker y no
+      #localhost, porque si no cada cliente intentaría conectarse a sí mismo
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+    #Healthcheck con el mismo patrón que postgres, para que los servicios esperen a que Kafka responda
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null 2>&1"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
+      start_period: 10s
+    networks:
+      - c2_network
+
+  #2. Servicio machines (gRPC, único dueño de la base de datos), réplica 1
   machines-1:
-    build: ./service_machines
+    build:
+      context: .                       #Raíz del proyecto, porque necesita go.mod, proto_gen/ y common/
+      dockerfile: service_machines/Dockerfile
     container_name: machines-1
+    restart: on-failure #Reintenta si falla el CREATE TABLE simultáneo
     environment:
       INSTANCE_ID: machines-1
       DB_HOST: postgres
       DB_USER: c2_user
       DB_PASSWORD: c2_password
       DB_NAME: c2_db
+      CONSUL_HTTP_ADDR: http://consul:8500
+      KAFKA_BROKER: kafka:9092           #Consume los eventos de scan y hardening
     depends_on:
       postgres:
+        condition: service_healthy
+      consul:
+        condition: service_started
+      kafka:
         condition: service_healthy
     networks:
       - c2_network
 
-  # 3. Servicio Machines - Réplica 2
+  #3. Servicio machines (gRPC, único dueño de la base de datos), réplica 2
   machines-2:
-    build: ./service_machines
+    build:
+      context: .                       #Raíz del proyecto, porque necesita go.mod, proto_gen/ y common/
+      dockerfile: service_machines/Dockerfile
     container_name: machines-2
+    restart: on-failure #Reintenta si falla el CREATE TABLE simultáneo
     environment:
       INSTANCE_ID: machines-2
       DB_HOST: postgres
       DB_USER: c2_user
       DB_PASSWORD: c2_password
       DB_NAME: c2_db
+      CONSUL_HTTP_ADDR: http://consul:8500
+      KAFKA_BROKER: kafka:9092           #Consume los eventos de scan y hardening
     depends_on:
       postgres:
+        condition: service_healthy
+      consul:
+        condition: service_started
+      kafka:
         condition: service_healthy
     networks:
       - c2_network
 
-  # 4. Servicio Machines - Réplica 3
+  #4. Servicio machines (gRPC, único dueño de la base de datos), réplica 3
   machines-3:
-    build: ./service_machines
+    build:
+      context: .                       #Raíz del proyecto, porque necesita go.mod, proto_gen/ y common/
+      dockerfile: service_machines/Dockerfile
     container_name: machines-3
+    restart: on-failure #Reintenta si falla el CREATE TABLE simultáneo
     environment:
       INSTANCE_ID: machines-3
       DB_HOST: postgres
       DB_USER: c2_user
       DB_PASSWORD: c2_password
       DB_NAME: c2_db
+      CONSUL_HTTP_ADDR: http://consul:8500
+      KAFKA_BROKER: kafka:9092           #Consume los eventos de scan y hardening
     depends_on:
       postgres:
+        condition: service_healthy
+      consul:
+        condition: service_started
+      kafka:
         condition: service_healthy
     networks:
       - c2_network
 
-  # 5. Servicio Hardening - Réplica 1
+  #5. Servicio hardening (gRPC), réplica 1
   hardening-1:
-    build: ./service_hardening
+    build:
+      context: .                       #Raíz del proyecto, porque necesita go.mod, proto_gen/ y common/
+      dockerfile: service_hardening/Dockerfile
     container_name: hardening-1
     environment:
       INSTANCE_ID: hardening-1
-      DB_HOST: postgres
-      DB_USER: c2_user
-      DB_PASSWORD: c2_password
-      DB_NAME: c2_db
+      MACHINES_GRPC_ADDR: haproxy:9000   #Comunicación entre servicios a través del balanceador (GetMachine)
+      CONSUL_HTTP_ADDR: http://consul:8500
+      KAFKA_BROKER: kafka:9092           #Publica sus resultados como eventos
     volumes:
       - ./data_machines:/app/data
     depends_on:
-      postgres:
+      consul:
+        condition: service_started
+      kafka:
         condition: service_healthy
     networks:
       - c2_network
 
-  # 6. Servicio Hardening - Réplica 2
+  #6. Servicio hardening (gRPC), réplica 2
   hardening-2:
-    build: ./service_hardening
+    build:
+      context: .                       #Raíz del proyecto, porque necesita go.mod, proto_gen/ y common/
+      dockerfile: service_hardening/Dockerfile
     container_name: hardening-2
     environment:
       INSTANCE_ID: hardening-2
-      DB_HOST: postgres
-      DB_USER: c2_user
-      DB_PASSWORD: c2_password
-      DB_NAME: c2_db
+      MACHINES_GRPC_ADDR: haproxy:9000   #Comunicación entre servicios a través del balanceador (GetMachine)
+      CONSUL_HTTP_ADDR: http://consul:8500
+      KAFKA_BROKER: kafka:9092           #Publica sus resultados como eventos
     volumes:
       - ./data_machines:/app/data
     depends_on:
-      postgres:
+      consul:
+        condition: service_started
+      kafka:
         condition: service_healthy
     networks:
       - c2_network
 
-  # 7. Servicio Hardening - Réplica 3
+  #7. Servicio hardening (gRPC), réplica 3
   hardening-3:
-    build: ./service_hardening
+    build:
+      context: .                       #Raíz del proyecto, porque necesita go.mod, proto_gen/ y common/
+      dockerfile: service_hardening/Dockerfile
     container_name: hardening-3
     environment:
       INSTANCE_ID: hardening-3
-      DB_HOST: postgres
-      DB_USER: c2_user
-      DB_PASSWORD: c2_password
-      DB_NAME: c2_db
+      MACHINES_GRPC_ADDR: haproxy:9000   #Comunicación entre servicios a través del balanceador (GetMachine)
+      CONSUL_HTTP_ADDR: http://consul:8500
+      KAFKA_BROKER: kafka:9092           #Publica sus resultados como eventos
     volumes:
       - ./data_machines:/app/data
     depends_on:
-      postgres:
+      consul:
+        condition: service_started
+      kafka:
         condition: service_healthy
     networks:
       - c2_network
 
-  # 8. Servicio Scan - Réplica 1
+  #8. Servicio scan (gRPC), réplica 1
   scan-1:
-    build: ./service_scan
+    build:
+      context: .                       #Raíz del proyecto, porque necesita go.mod, proto_gen/ y common/
+      dockerfile: service_scan/Dockerfile
     container_name: scan-1
     environment:
       INSTANCE_ID: scan-1
-      DB_HOST: postgres
-      DB_USER: c2_user
-      DB_PASSWORD: c2_password
-      DB_NAME: c2_db
+      MACHINES_GRPC_ADDR: haproxy:9000   #Comunicación entre servicios a través del balanceador (GetMachine)
+      CONSUL_HTTP_ADDR: http://consul:8500
+      KAFKA_BROKER: kafka:9092           #Publica sus resultados como eventos
     volumes:
       - ./data_machines:/app/data
     depends_on:
-      postgres:
+      consul:
+        condition: service_started
+      kafka:
         condition: service_healthy
     networks:
       - c2_network
 
-  # 9. Servicio Scan - Réplica 2
+  #9. Servicio scan (gRPC), réplica 2
   scan-2:
-    build: ./service_scan
+    build:
+      context: .                       #Raíz del proyecto, porque necesita go.mod, proto_gen/ y common/
+      dockerfile: service_scan/Dockerfile
     container_name: scan-2
     environment:
       INSTANCE_ID: scan-2
-      DB_HOST: postgres
-      DB_USER: c2_user
-      DB_PASSWORD: c2_password
-      DB_NAME: c2_db
+      MACHINES_GRPC_ADDR: haproxy:9000   #Comunicación entre servicios a través del balanceador (GetMachine)
+      CONSUL_HTTP_ADDR: http://consul:8500
+      KAFKA_BROKER: kafka:9092           #Publica sus resultados como eventos
     volumes:
       - ./data_machines:/app/data
     depends_on:
-      postgres:
+      consul:
+        condition: service_started
+      kafka:
         condition: service_healthy
     networks:
       - c2_network
 
-  # 10. Servicio Scan - Réplica 3
+  #10. Servicio scan (gRPC), réplica 3
   scan-3:
-    build: ./service_scan
+    build:
+      context: .                       #Raíz del proyecto, porque necesita go.mod, proto_gen/ y common/
+      dockerfile: service_scan/Dockerfile
     container_name: scan-3
     environment:
       INSTANCE_ID: scan-3
-      DB_HOST: postgres
-      DB_USER: c2_user
-      DB_PASSWORD: c2_password
-      DB_NAME: c2_db
+      MACHINES_GRPC_ADDR: haproxy:9000   #Comunicación entre servicios a través del balanceador (GetMachine)
+      CONSUL_HTTP_ADDR: http://consul:8500
+      KAFKA_BROKER: kafka:9092           #Publica sus resultados como eventos
     volumes:
       - ./data_machines:/app/data
     depends_on:
-      postgres:
+      consul:
+        condition: service_started
+      kafka:
         condition: service_healthy
     networks:
       - c2_network
 
-  # 11. Middleware / API Gateway
-  gateway:
-    build: ./gateway
-    container_name: gateway
-    ports:
-      - "8000:8000"
+  #10b. audit, otro consumer group (audit-service) sobre los mismos tópicos, por eso recibe todos
+  #los eventos (fan-out) y solo escribe un registro de auditoría en su log, visible con docker logs -f audit
+  audit:
+    build:
+      context: .                       #Raíz del proyecto, porque necesita go.mod, common/, events/ y kafkax/
+      dockerfile: service_audit/Dockerfile
+    container_name: audit
+    environment:
+      KAFKA_BROKER: kafka:9092
     depends_on:
+      kafka:
+        condition: service_healthy
+    networks:
+      - c2_network
+
+  #11. api-rest, traductor de REST a gRPC para el navegador, con 2 réplicas
+  #Recibe las rutas /api/ y llama a los backends por gRPC a través de HAProxy en el puerto 9000
+  api-rest-1:
+    build:
+      context: .                       #Raíz del proyecto, porque necesita go.mod, proto_gen/ y common/
+      dockerfile: api_rest/Dockerfile
+    container_name: api-rest-1
+    environment:
+      INSTANCE_ID: api-rest-1
+      GRPC_ADDR: haproxy:9000
+      CONSUL_HTTP_ADDR: http://consul:8500
+    depends_on:
+      consul:
+        condition: service_started
+    networks:
+      - c2_network
+
+  api-rest-2:
+    build:
+      context: .                       #Raíz del proyecto, porque necesita go.mod, proto_gen/ y common/
+      dockerfile: api_rest/Dockerfile
+    container_name: api-rest-2
+    environment:
+      INSTANCE_ID: api-rest-2
+      GRPC_ADDR: haproxy:9000
+      CONSUL_HTTP_ADDR: http://consul:8500
+    depends_on:
+      consul:
+        condition: service_started
+    networks:
+      - c2_network
+
+  #12. API Gateway con dos réplicas de Nginx, cada una con consul-template, que genera los upstreams
+  #de nginx.conf desde Consul y recarga Nginx cuando cambian las réplicas
+  #Puerto 8000 para REST hacia api-rest y puerto 9000 para gRPC hacia los backends, sin puertos publicados
+  nginx-gateway-1:
+    build: ./nginx-gateway
+    container_name: nginx-gateway-1
+    environment:
+      CONSUL_HTTP_ADDR: consul:8500
+    depends_on:
+      - consul
       - machines-1
       - machines-2
       - machines-3
@@ -198,16 +333,54 @@ services:
       - scan-1
       - scan-2
       - scan-3
+      - api-rest-1
+      - api-rest-2
     networks:
       - c2_network
 
-  # 12. Frontend
+  nginx-gateway-2:
+    build: ./nginx-gateway
+    container_name: nginx-gateway-2
+    environment:
+      CONSUL_HTTP_ADDR: consul:8500
+    depends_on:
+      - consul
+      - machines-1
+      - machines-2
+      - machines-3
+      - hardening-1
+      - hardening-2
+      - hardening-3
+      - scan-1
+      - scan-2
+      - scan-3
+      - api-rest-1
+      - api-rest-2
+    networks:
+      - c2_network
+
+  #13. HAProxy como puerta de entrada, que reparte el tráfico entre los dos gateways Nginx por sus
+  #nombres fijos de Docker, una lista pequeña que casi no cambia
+  haproxy:
+    build: ./haproxy
+    container_name: haproxy
+    ports:
+      - "8000:8000"   #REST, donde llama el frontend
+      - "9000:9000"   #gRPC para grpcurl y las llamadas entre servicios
+      - "8404:8404"   #Página de estadísticas en http://localhost:8404/stats
+    depends_on:
+      - nginx-gateway-1
+      - nginx-gateway-2
+    networks:
+      - c2_network
+
+  #14. Frontend
   frontend:
     build: ./frontend
     container_name: frontend
     ports:
       - "80:80"
     depends_on:
-      - gateway
+      - haproxy
     networks:
       - c2_network

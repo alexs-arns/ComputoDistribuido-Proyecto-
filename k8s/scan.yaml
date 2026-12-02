@@ -1,0 +1,122 @@
+#scan, servicio gRPC de DLP y malware con 3 réplicas
+#Llama a machines (GetMachine) a través del gateway y publica sus resultados en Kafka
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: scan
+  labels:
+    app: scan
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: scan
+  template:
+    metadata:
+      labels:
+        app: scan
+    spec:
+      #Equivalente de depends_on, espera a que Kafka acepte conexiones
+      initContainers:
+      - name: wait-for-kafka
+        image: busybox:1.37.0
+        command: ["sh", "-c", "until nc -z -w 2 kafka 9092; do echo 'esperando a kafka...'; sleep 2; done"]
+      containers:
+      - name: scan
+        image: c2-scan:latest
+        imagePullPolicy: Never
+        ports:
+        - containerPort: 50051
+          name: grpc       #RPC con mTLS
+        - containerPort: 50052
+          name: health     #Solo grpc.health.v1, sin TLS, para las probes
+        env:
+        - name: INSTANCE_ID #Nombre del Pod (Downward API)
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
+        #Comunicación entre servicios a través del balanceador, el Service nginx-gateway
+        - name: MACHINES_GRPC_ADDR
+          value: nginx-gateway:9000
+        - name: KAFKA_BROKER
+          value: kafka:9092
+        #mTLS hacia Kafka con el mismo certificado, la identidad del servicio, que usa en gRPC
+        - name: KAFKA_TLS_DIR
+          value: /etc/ssl/certs/grpc
+        #Destino de trazas, métricas y logs (OTLP por gRPC, sin TLS)
+        #Sin esta variable, como en docker-compose, common.InitTelemetry no hace nada
+        - name: OTEL_EXPORTER_OTLP_ENDPOINT
+          value: http://otel-collector:4317
+        #mTLS como servidor en el puerto 50051 y como cliente hacia nginx-gateway en el puerto 9000 (GetMachine)
+        #Usa el mismo certificado para los dos papeles
+        - name: GRPC_TLS_DIR
+          value: /etc/ssl/certs/grpc
+        #Laboratorio de VMs con LAB_MODE, AUTO_CONTAIN y LAB_DIR (k8s/lab.yaml)
+        #Es opcional, así que el Pod arranca igual si el ConfigMap todavía no existe
+        envFrom:
+        - configMapRef:
+            name: lab-config
+            optional: true
+        #Probes en el puerto 50052 sin TLS, porque la probe grpc de Kubernetes no habla TLS
+        readinessProbe:
+          grpc:
+            port: 50052
+          periodSeconds: 5
+          timeoutSeconds: 2
+        livenessProbe:
+          grpc:
+            port: 50052
+          initialDelaySeconds: 10
+          periodSeconds: 10
+          timeoutSeconds: 2
+          failureThreshold: 3
+        lifecycle:
+          preStop:
+            sleep:
+              seconds: 5
+        volumeMounts:
+        - name: tls-certs
+          mountPath: /etc/ssl/certs/grpc
+          readOnly: true
+        - name: data-machines
+          mountPath: /app/data #Ruta que usa el código, igual que el volumen de docker-compose
+        - name: lab-files
+          mountPath: /etc/c2/lab #inventory.json, signatures.json, id_ed25519 y hostkeys.txt
+          readOnly: true
+      volumes:
+      #Laboratorio de VMs con el Secret (llave SSH y huellas) y el ConfigMap (inventario y firmas) en una
+      #sola carpeta, ambos opcionales, así que sin ellos la carpeta queda vacía y el modo folders funciona igual
+      - name: lab-files
+        projected:
+          defaultMode: 0400
+          sources:
+          - secret:
+              name: lab-ssh-secret
+              optional: true
+          - configMap:
+              name: lab-inventory
+              optional: true
+      #Secret con tls.crt, tls.key (identidad scan) y ca.crt, creado por kubernetes_flow.sh desde certs/
+      - name: tls-certs
+        secret:
+          secretName: grpc-scan-secret
+      #Carpeta del nodo de Minikube, que a su vez es ./data_machines del host (make mount_data)
+      #Con type Directory, si la carpeta no existe porque falta el montaje, el Pod no arranca en lugar de usar una carpeta vacía
+      - name: data-machines
+        hostPath:
+          path: /data_machines
+          type: Directory
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: scan
+spec:
+  clusterIP: None #Headless, el DNS devuelve las IPs de los Pods listos y lo consulta Nginx
+  selector:
+    app: scan
+  ports:
+  - name: grpc
+    port: 50051
+    targetPort: 50051
+    protocol: TCP

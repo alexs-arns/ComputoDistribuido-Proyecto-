@@ -1,0 +1,89 @@
+#api-rest, traductor de REST a gRPC para el navegador, con 2 réplicas
+#Recibe /api/ desde Nginx en el puerto 8000 y llama a los backends por gRPC a través del Service nginx-gateway en el puerto 9000
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api-rest
+  labels:
+    app: api-rest
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: api-rest
+  template:
+    metadata:
+      labels:
+        app: api-rest
+    spec:
+      containers:
+      - name: api-rest
+        image: c2-api-rest:latest
+        imagePullPolicy: Never
+        ports:
+        - containerPort: 8080
+          name: https      #REST con mTLS, solo Nginx con su certificado puede llamar
+        - containerPort: 8081
+          name: health     #Solo /heartbeat, sin TLS, para las probes
+        env:
+        - name: INSTANCE_ID #Nombre del Pod (Downward API), visible en la cabecera X-Instance-Id
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
+        - name: GRPC_ADDR #Balanceador gRPC
+          value: nginx-gateway:9000
+        #mTLS donde api-rest es cliente gRPC, y common.DialGRPC presenta su certificado y exige que el
+        #servidor sea nginx-gateway (SAN)
+        - name: GRPC_TLS_DIR
+          value: /etc/ssl/certs/grpc
+        #mTLS en el REST interno entre Nginx y api-rest, donde el puerto 8080 pasa a ser HTTPS y exige certificado
+        #Usa el mismo certificado que en gRPC, con la identidad api-rest también como servidor
+        - name: REST_TLS_DIR
+          value: /etc/ssl/certs/grpc
+        #Destino de trazas, métricas y logs (OTLP por gRPC, sin TLS)
+        #Sin esta variable, como en docker-compose, common.InitTelemetry no hace nada
+        - name: OTEL_EXPORTER_OTLP_ENDPOINT
+          value: http://otel-collector:4317
+        #El mismo /heartbeat que consulta Consul en docker-compose, en el puerto 8081 sin TLS, porque las
+        #probes httpGet de Kubernetes no presentan certificado y el puerto 8080 lo exige
+        readinessProbe:
+          httpGet:
+            path: /heartbeat
+            port: 8081
+          periodSeconds: 5
+          timeoutSeconds: 2
+        livenessProbe:
+          httpGet:
+            path: /heartbeat
+            port: 8081
+          initialDelaySeconds: 5
+          periodSeconds: 10
+          timeoutSeconds: 2
+          failureThreshold: 3
+        lifecycle:
+          preStop:
+            sleep:
+              seconds: 5
+        volumeMounts:
+        - name: tls-certs
+          mountPath: /etc/ssl/certs/grpc
+          readOnly: true
+      volumes:
+      #Secret con tls.crt, tls.key (identidad api-rest, como cliente gRPC y servidor HTTPS) y ca.crt
+      - name: tls-certs
+        secret:
+          secretName: grpc-api-rest-secret
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: api-rest
+spec:
+  clusterIP: None #Headless, Nginx resuelve las IPs de los Pods listos
+  selector:
+    app: api-rest
+  ports:
+  - name: https
+    port: 8080
+    targetPort: 8080
+    protocol: TCP

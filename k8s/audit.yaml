@@ -1,0 +1,51 @@
+#audit, consumidor de Kafka con su propio grupo (audit-service), por eso recibe todos los eventos (fan-out)
+#Solo escribe en su log, que se ve con kubectl logs -f deploy/audit
+#No abre puertos, así que no tiene Service ni probes
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: audit
+  labels:
+    app: audit
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: audit
+  template:
+    metadata:
+      labels:
+        app: audit
+    spec:
+      initContainers:
+      - name: wait-for-kafka
+        image: busybox:1.37.0
+        command: ["sh", "-c", "until nc -z -w 2 kafka 9092; do echo 'esperando a kafka...'; sleep 2; done"]
+      containers:
+      - name: audit
+        image: c2-audit:latest
+        imagePullPolicy: Never
+        env:
+        - name: INSTANCE_ID #Nombre del Pod (Downward API), que identifica la réplica en métricas, logs y trazas
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.name
+        - name: KAFKA_BROKER
+          value: kafka:9092
+        #mTLS hacia Kafka con la misma ruta que en los demás servicios Go, aunque audit no usa gRPC,
+        #porque ahí vive el certificado que identifica al servicio
+        - name: KAFKA_TLS_DIR
+          value: /etc/ssl/certs/grpc
+        #Destino de trazas, métricas y logs (OTLP por gRPC, sin TLS)
+        #Sin esta variable, como en docker-compose, common.InitTelemetry no hace nada
+        - name: OTEL_EXPORTER_OTLP_ENDPOINT
+          value: http://otel-collector:4317
+        volumeMounts:
+        - name: tls-certs
+          mountPath: /etc/ssl/certs/grpc
+          readOnly: true
+      volumes:
+      #Secret con tls.crt, tls.key (identidad audit, solo cliente) y ca.crt
+      - name: tls-certs
+        secret:
+          secretName: grpc-audit-secret

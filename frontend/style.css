@@ -19,14 +19,14 @@ header {
 }
 
 .container {
-    max-width: 800px;
+    max-width: 900px; /*Ancho suficiente para la columna Conexión del laboratorio*/
     margin: 0 auto;
     background-color: white;
     border: 1px solid gray;
     padding: 20px;
 }
 
-/* Tabs */
+/*Pestañas*/
 .tabs {
     display: flex;
     gap: 5px;
@@ -55,7 +55,7 @@ header {
     display: block;
 }
 
-/* Tablas */
+/*Tablas*/
 table {
     width: 100%;
     border-collapse: collapse;
@@ -72,7 +72,7 @@ th {
     background-color: gainsboro;
 }
 
-/* Formularios y Botones */
+/*Formularios y botones*/
 .action-group {
     display: flex;
     justify-content: center;
@@ -92,7 +92,31 @@ button.action-btn {
     cursor: pointer;
 }
 
-/* Estado / Semáforo */
+/*Botón Reiniciar laboratorio en rojo por ser una acción destructiva*/
+button.action-btn.danger-btn {
+    background-color: red;
+    color: white;
+    border-color: darkred;
+}
+
+button.action-btn:disabled {
+    opacity: 0.5;
+    cursor: wait;
+}
+
+/*Botón Liberar dentro de la tabla y lista de hallazgos*/
+button.small-btn {
+    padding: 2px 8px;
+    font-size: 0.8rem;
+    cursor: pointer;
+}
+
+ul.findings {
+    text-align: left;
+    margin: 8px 0;
+}
+
+/*Estado y semáforo*/
 .badge {
     padding: 2px 6px;
     color: white;
@@ -120,4 +144,73 @@ button.action-btn {
 .result-box.error {
     border-color: red;
     color: red;
+}
+/*-------------------- Laboratorio de VMs --------------------*/
+
+/*Etiqueta del modo del laboratorio en el encabezado*/
+.mode-tag {
+    display: inline-block;
+    padding: 2px 8px;
+    border: 1px solid white;
+    font-size: 0.85rem;
+    font-family: monospace;
+}
+
+/*Columnas y botones que solo existen en modo vms, ocultos salvo cuando el body tiene la clase mode-vms*/
+body:not(.mode-vms) .lab-only {
+    display: none;
+}
+
+label.auto-refresh {
+    margin-left: 10px;
+    font-size: 0.85rem;
+}
+
+.table-note {
+    text-align: right;
+    margin: 4px 0 0;
+    color: gray;
+}
+
+/*Punto de la columna Conexión*/
+.dot {
+    display: inline-block;
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    vertical-align: middle;
+}
+.dot.green { background-color: green; }
+.dot.red { background-color: red; }
+.dot.gray { background-color: lightgray; }
+
+.conn-error {
+    color: red;
+}
+
+/*Fila informativa del bastión GrosoGW, que no se administra*/
+tr.bastion-row td {
+    background-color: whitesmoke;
+    color: dimgray;
+}
+
+/*Tabla antes y después de los controles de hardening, dentro de la caja de resultado*/
+table.controls-table {
+    color: black;
+    font-size: 0.9rem;
+}
+table.controls-table td {
+    padding: 4px 6px;
+}
+table.controls-table td:nth-child(2),
+table.controls-table td:nth-child(5) {
+    text-align: left;
+}
+.mark.ok { color: green; font-weight: bold; }
+.mark.fail { color: red; font-weight: bold; }
+
+/*Línea con el tiempo de aislamiento debajo del resultado del escaneo de malware*/
+.containment {
+    margin-top: 8px;
+    color: black;
 }

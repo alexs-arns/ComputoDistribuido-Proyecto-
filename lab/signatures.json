@@ -1,0 +1,10 @@
+[
+  {
+    "sha256": "e42bdff3ca4c132fd034ab59969bf32bcec03cff7d4fd568cae7a44fce55ebe9",
+    "name": "C2-Lab.TestSample"
+  },
+  {
+    "sha256": "98ae84c2433f4e06eba9f5ec0b77b6e1421797736838bdb44ffc9bd1a0c26c26",
+    "name": "C2-Lab.KnownMalicious"
+  }
+]

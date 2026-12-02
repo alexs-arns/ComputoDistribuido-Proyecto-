@@ -1,0 +1,83 @@
+#PostgreSQL, la base de datos de machines, su único dueño
+#StatefulSet en lugar de Deployment, así el Pod tiene nombre fijo (postgres-0) y su propio disco
+#(PersistentVolumeClaim) que sobrevive aunque el Pod se borre y se vuelva a crear
+#Las credenciales vienen del Secret postgres-secret, que crea k8s/kubernetes_flow.sh con
+#kubectl create secret generic
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+  labels:
+    app: postgres
+spec:
+  serviceName: postgres
+  replicas: 1
+  selector:
+    matchLabels:
+      app: postgres
+  template:
+    metadata:
+      labels:
+        app: postgres
+    spec:
+      #Sin esto, Kubernetes inyecta variables como POSTGRES_PORT con la dirección del Service postgres,
+      #y la imagen de Postgres lee las variables que empiezan con POSTGRES_
+      enableServiceLinks: false
+      containers:
+      - name: postgres
+        image: postgres:15.19-alpine
+        ports:
+        - containerPort: 5432
+        env:
+        - name: POSTGRES_USER
+          valueFrom:
+            secretKeyRef:
+              name: postgres-secret
+              key: POSTGRES_USER
+        - name: POSTGRES_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: postgres-secret
+              key: POSTGRES_PASSWORD
+        - name: POSTGRES_DB
+          valueFrom:
+            secretKeyRef:
+              name: postgres-secret
+              key: POSTGRES_DB
+        #Los datos van en una subcarpeta del disco, como recomienda la imagen oficial cuando se monta
+        #un volumen, porque el directorio raíz del volumen puede no estar vacío
+        - name: PGDATA
+          value: /var/lib/postgresql/data/pgdata
+        #Misma revisión que el healthcheck de docker-compose, así el Service solo manda tráfico, y los
+        #initContainers de machines solo continúan, cuando Postgres acepta conexiones
+        readinessProbe:
+          exec:
+            command: ["sh", "-c", "pg_isready -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\""]
+          periodSeconds: 5
+          timeoutSeconds: 5
+        volumeMounts:
+        - name: data
+          mountPath: /var/lib/postgresql/data
+  #Un disco por réplica, aquí solo una, que Minikube crea solo con la StorageClass standard
+  volumeClaimTemplates:
+  - metadata:
+      name: data
+    spec:
+      accessModes: ["ReadWriteOnce"]
+      resources:
+        requests:
+          storage: 1Gi
+---
+#Dirección fija postgres en el puerto 5432 para machines, igual que en docker-compose
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+spec:
+  type: ClusterIP
+  selector:
+    app: postgres
+  ports:
+  - port: 5432
+    targetPort: 5432
+    protocol: TCP

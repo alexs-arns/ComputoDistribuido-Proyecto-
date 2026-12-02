@@ -1,0 +1,8 @@
+#Llave privada de la plataforma para el laboratorio de VMs, que nunca va al repositorio
+lab/keys/
+
+#Huellas de host de las VMs, que se generan en cada equipo a partir de lab/hostkeys.example.txt
+lab/hostkeys.txt
+
+#Certificados y llaves privadas del mTLS, que genera certs.sh en cada equipo
+certs/

@@ -1,0 +1,117 @@
+//Contrato gRPC del proyecto
+//El código Go de proto_gen/ se genera a partir de este archivo con el Makefile
+syntax = "proto3";
+package c2;
+option go_package = "/proto_gen";
+
+//machines es el único servicio que maneja la base de datos
+//scan y hardening le envían sus resultados como eventos de Kafka, por eso machines solo ofrece lecturas
+service MachinesService {
+  rpc ListMachines(ListMachinesRequest) returns (ListMachinesResponse);
+  rpc GetMachine(MachineRequest) returns (Machine);
+}
+
+service ScanService {
+  rpc ScanDLP(MachineRequest) returns (ScanResponse);
+  rpc ScanMalware(MachineRequest) returns (ScanResponse);
+}
+
+service HardeningService {
+  rpc ApplyHardening(MachineRequest) returns (HardeningResponse);
+  //RPC del laboratorio de VMs, que van en HardeningService para que Nginx los enrute con la misma
+  //location /c2.HardeningService/
+  rpc CheckLab(CheckLabRequest) returns (CheckLabResponse);       //Revisión de la conexión SSH con cada VM
+  rpc ResetLab(ResetLabRequest) returns (ResetLabResponse);       //Escenario inicial en todas las VMs
+  rpc ReleaseMachine(MachineRequest) returns (HardeningResponse); //Liberación del aislamiento de red
+}
+
+message MachineRequest {
+  string machine_id = 1;
+}
+
+message ListMachinesRequest {}
+
+message ListMachinesResponse {
+  repeated Machine machines = 1;
+}
+
+//Misma información que la tabla machines de PostgreSQL
+message Machine {
+  string id = 1;
+  string hardening_status = 2;
+  bool has_confidential_data = 3;
+  reserved 4;                //Número reservado, no se puede reutilizar en campos nuevos
+  reserved "is_online";      //Nombre reservado por la misma razón
+  bool is_blocked = 5;       //En modo vms indica que la plataforma aisló la VM, y lo cambian los eventos de response.actions
+  int32 hardening_score = 6; //Controles que pasan, por ejemplo 7 de 9
+  int32 hardening_total = 7; //Controles evaluados (9)
+}
+
+//Hallazgo de un escaneo
+//En malware trae ruta, sha256 y firma, y en DLP trae ruta y detalle, por ejemplo "3 números Visa válidos"
+//Los números completos nunca viajan
+message Finding {
+  string path = 1;
+  string sha256 = 2;
+  string signature = 3;
+  string detail = 4;
+}
+
+message ScanResponse {
+  string machine_id = 1;
+  repeated string scanned_files = 2;
+  bool detected = 3;
+  string message = 4;
+  repeated Finding findings = 5;
+}
+
+//Resultado de un control de hardening, antes y después de aplicar la política
+message ControlResult {
+  string id = 1;      //SSH-01, FW-01 y los demás
+  string title = 2;   //Nombre del control, por ejemplo "Root solo con llave"
+  bool passed_before = 3;
+  bool passed_after = 4;
+  string detail = 5;  //Lo que reportó controls.sh check al final
+}
+
+message HardeningResponse {
+  string machine_id = 1;
+  string status = 2;
+  string message = 3;
+  repeated ControlResult controls = 4;
+  int32 score = 5; //Controles que pasan al final
+  int32 total = 6; //Controles evaluados
+}
+
+message CheckLabRequest {}
+
+message LabMachineStatus {
+  string machine_id = 1;
+  string ip = 2;
+  bool reachable = 3;
+  int64 latency_ms = 4;
+  string hostname = 5;
+  string kernel = 6;
+  string error = 7;
+}
+
+message CheckLabResponse {
+  string lab_mode = 1; //Modo vms o folders
+  repeated LabMachineStatus machines = 2;
+  //Bastión GrosoGW, solo informativo porque no se le aplica hardening ni escaneo
+  //Su ip es management_ip, la IP en la red interna, y hostname y kernel van vacíos
+  LabMachineStatus bastion = 3;
+}
+
+message ResetLabRequest {}
+
+message ResetLabResult {
+  string machine_id = 1;
+  bool ok = 2;
+  int64 duration_ms = 3;
+  string error = 4;
+}
+
+message ResetLabResponse {
+  repeated ResetLabResult results = 1;
+}

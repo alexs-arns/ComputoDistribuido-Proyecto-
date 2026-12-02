@@ -1,0 +1,162 @@
+#Apache Kafka con un broker en modo KRaft (sin Zookeeper) y las mismas variables que en docker-compose.yml
+#Los tópicos los crean los servicios al arrancar (kafkax.EnsureTopics)
+#StatefulSet con nombre fijo (kafka-0) y disco propio, así los tópicos y los offsets de los consumer
+#groups sobreviven si el Pod se recrea
+#
+#mTLS, donde el listener de los clientes en el puerto 9092 es SSL y exige un certificado de cliente
+#firmado por la CA del proyecto (ssl.client.auth en required)
+#Los servicios Go se conectan con su propio certificado (KAFKA_TLS_DIR), y el listener del
+#controlador KRaft en el puerto 9093 queda solo en localhost
+#
+#Archivo de configuración de cliente para las herramientas kafka-*.sh dentro del Pod, usado por la
+#readinessProbe y los comandos de la demo con --command-config /etc/kafka/client/client.properties
+#Usa el certificado del propio broker como certificado de cliente
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kafka-client-config
+data:
+  client.properties: |
+    security.protocol=SSL
+    ssl.keystore.type=PEM
+    ssl.keystore.location=/etc/kafka/tls/keystore.pem
+    ssl.truststore.type=PEM
+    ssl.truststore.location=/etc/kafka/tls/ca.crt
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: kafka
+  labels:
+    app: kafka
+spec:
+  serviceName: kafka
+  replicas: 1
+  selector:
+    matchLabels:
+      app: kafka
+  template:
+    metadata:
+      labels:
+        app: kafka
+    spec:
+      #El Service se llama kafka, así que Kubernetes inyectaría variables como KAFKA_PORT y
+      #KAFKA_SERVICE_HOST, y la imagen de Kafka convierte toda variable KAFKA_* en configuración del
+      #broker y no arrancaría, por eso se apagan esas variables
+      enableServiceLinks: false
+      #La imagen corre como el usuario appuser (uid 1000), y fsGroup le da permiso de escritura en el disco
+      securityContext:
+        fsGroup: 1000
+      containers:
+      - name: kafka
+        image: apache/kafka:3.8.0
+        ports:
+        - containerPort: 9092
+          name: client
+        env:
+        - name: KAFKA_NODE_ID
+          value: "1"
+        - name: KAFKA_PROCESS_ROLES
+          value: broker,controller
+        #Dos listeners
+        #MTLS en el puerto 9092 para los clientes (los servicios Go), con protocolo SSL y mTLS
+        #CONTROLLER en el puerto 9093 para el controlador KRaft, solo en localhost
+        #El nombre MTLS es a propósito, porque si el script de arranque de la imagen ve SSL en
+        #KAFKA_ADVERTISED_LISTENERS exige almacenes Java con contraseña
+        #Con otro nombre, y el protocolo SSL en el mapa de abajo, se usan directamente los PEM del proyecto
+        - name: KAFKA_LISTENERS
+          value: MTLS://:9092,CONTROLLER://localhost:9093
+        #Kafka anuncia el nombre del Service, así los clientes vuelven a conectarse a kafka en el puerto 9092
+        - name: KAFKA_ADVERTISED_LISTENERS
+          value: MTLS://kafka:9092
+        - name: KAFKA_CONTROLLER_LISTENER_NAMES
+          value: CONTROLLER
+        - name: KAFKA_LISTENER_SECURITY_PROTOCOL_MAP
+          value: CONTROLLER:PLAINTEXT,MTLS:SSL
+        - name: KAFKA_INTER_BROKER_LISTENER_NAME #Listener para la comunicación entre brokers, sin opción PLAINTEXT
+          value: MTLS
+        #--- mTLS, donde la imagen convierte KAFKA_SSL_X_Y en ssl.x.y de server.properties ---
+        #Certificado del broker (llave y certificado en un PEM) y la CA en la que confía
+        - name: KAFKA_SSL_KEYSTORE_TYPE
+          value: PEM
+        - name: KAFKA_SSL_KEYSTORE_LOCATION
+          value: /etc/kafka/tls/keystore.pem
+        - name: KAFKA_SSL_TRUSTSTORE_TYPE
+          value: PEM
+        - name: KAFKA_SSL_TRUSTSTORE_LOCATION
+          value: /etc/kafka/tls/ca.crt
+        #La "m" de mTLS, el broker exige certificado al cliente (como RequireAndVerifyClientCert en Go)
+        - name: KAFKA_SSL_CLIENT_AUTH
+          value: required
+        - name: KAFKA_SSL_PROTOCOL
+          value: TLSv1.3
+        - name: KAFKA_SSL_ENABLED_PROTOCOLS
+          value: TLSv1.3
+        - name: KAFKA_CONTROLLER_QUORUM_VOTERS
+          value: 1@localhost:9093
+        - name: KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR
+          value: "1"
+        - name: KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR
+          value: "1"
+        - name: KAFKA_TRANSACTION_STATE_LOG_MIN_ISR
+          value: "1"
+        - name: KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS
+          value: "0"
+        #Datos en el disco del StatefulSet, porque por defecto la imagen usa /tmp
+        - name: KAFKA_LOG_DIRS
+          value: /var/lib/kafka/data
+        #Memoria de la JVM limitada, porque Minikube tiene 8 GB para unos 22 Pods
+        - name: KAFKA_HEAP_OPTS
+          value: "-Xmx512m -Xms512m"
+        #Misma revisión que el healthcheck de docker-compose, el broker responde a su API
+        #Mientras no la pase, el Service no lo anuncia y los initContainers de los servicios esperan
+        #Con mTLS la herramienta también necesita certificado (--command-config)
+        readinessProbe:
+          exec:
+            command: ["sh", "-c", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 --command-config /etc/kafka/client/client.properties > /dev/null 2>&1"]
+          initialDelaySeconds: 10
+          periodSeconds: 10
+          timeoutSeconds: 15
+        livenessProbe:
+          tcpSocket:
+            port: 9092
+          initialDelaySeconds: 60
+          periodSeconds: 10
+        volumeMounts:
+        - name: data
+          mountPath: /var/lib/kafka/data
+        - name: tls
+          mountPath: /etc/kafka/tls
+          readOnly: true
+        - name: client-config
+          mountPath: /etc/kafka/client
+          readOnly: true
+      volumes:
+      #Secret con keystore.pem (llave y certificado de kafka) y ca.crt, creado por kubernetes_flow.sh
+      - name: tls
+        secret:
+          secretName: kafka-tls-secret
+      - name: client-config
+        configMap:
+          name: kafka-client-config
+  volumeClaimTemplates:
+  - metadata:
+      name: data
+    spec:
+      accessModes: ["ReadWriteOnce"]
+      resources:
+        requests:
+          storage: 1Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kafka
+spec:
+  type: ClusterIP
+  selector:
+    app: kafka
+  ports:
+  - port: 9092
+    targetPort: 9092
+    protocol: TCP

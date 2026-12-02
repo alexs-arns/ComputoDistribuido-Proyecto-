@@ -1,17 +1,21 @@
-# Imagen oficial de Go como base (versión alpina para que sea ligera)
-FROM golang:alpine AS build
-# Directorio de trabajo dentro del contenedor
+#Se construye desde la raíz del proyecto (build.context con punto en docker-compose.yml) para poder
+#copiar el go.mod único, el código generado de gRPC (proto_gen/), common/ y Kafka (events/ y kafkax/)
+FROM golang:1.26-alpine AS build
 WORKDIR /app
-# Inicializar un módulo go y instalar la librería de postgres
-RUN go mod init service_hardening
-RUN go get github.com/lib/pq
-# Copiar el código fuente
+#Primero solo las dependencias, para que Docker las reutilice entre builds
+COPY go.mod go.sum ./
+RUN go mod download
+COPY proto_gen/ proto_gen/
+COPY common/ common/
+COPY events/ events/
+COPY kafkax/ kafkax/
+#Cliente SSH del laboratorio de VMs y scripts embebidos con go:embed
+COPY labssh/ labssh/
+COPY service_hardening/ service_hardening/
+RUN go build -o /app/main ./service_hardening
 
-COPY main.go .
-# Compilar la aplicación
-
-RUN go build -o main .
-# Exponer el puerto
-EXPOSE 8080
-#Arrancar servicio
+FROM alpine:latest
+WORKDIR /app
+COPY --from=build /app/main .
+EXPOSE 50051
 CMD ["./main"]
